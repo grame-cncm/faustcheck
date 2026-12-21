@@ -124,7 +124,7 @@ options of a suite can be set for a project in the case file's `options`.
 ## 5. What a port has to install
 
 ```bash
-python3 -m pip install -e ../faustcheck   # Xcode's Python 3.9: --user --no-build-isolation
+python3 -m pip install faustcheck   # Xcode's Python 3.9: --user
 ```
 
 and the faustprobe of its case file (README.md, *Install*). A port that

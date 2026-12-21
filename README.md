@@ -14,15 +14,21 @@ long renders in single and double precision.
 ## Install
 
 ```bash
-python3 -m pip install -e ~/Developpements/faustcheck
+python3 -m pip install faustcheck
+```
+
+or, to work on it, from a clone of <https://github.com/grame-cncm/faustcheck>:
+
+```bash
+python3 -m pip install -e faustcheck
 ```
 
 With the Python 3.9 of Xcode (`/usr/bin/python3`, pip 21.2, setuptools 58),
-the editable install goes through `setup.py develop` and needs
-`--user --no-build-isolation`:
+add `--user`, and for the editable install, which goes through `setup.py
+develop`, `--no-build-isolation` too:
 
 ```bash
-python3 -m pip install --user --no-build-isolation -e ~/Developpements/faustcheck
+python3 -m pip install --user --no-build-isolation -e faustcheck
 ```
 
 and one faustprobe of December 2026 or later (it needs `--segment`,
@@ -131,6 +137,23 @@ faustcheck.configure(root=ROOT, includes=[ROOT, ROOT / "dx7"],
                      build_dir=ROOT / "tests" / "build-precision", faustprobe="c++")
 from faustcheck import runner, suites
 ```
+
+## Releasing
+
+`.github/workflows/publish.yml` runs the tests on every push (Python 3.9 and
+3.12, without faustprobe), builds the package and checks it with `twine check
+--strict`. On a tag `vX.Y.Z` it also publishes it on PyPI by Trusted
+Publishing: the PyPI project trusts this repository, this workflow and the
+GitHub environment `pypi`, and no token is stored anywhere. A release is:
+
+1. raise `__version__` in `faustcheck/__init__.py` (setup.cfg reads it),
+   commit;
+2. `git tag vX.Y.Z` and push the tag; the workflow refuses a tag that is not
+   the package's version.
+
+## License
+
+MIT (`LICENSE`).
 
 ## Changing faustcheck
 

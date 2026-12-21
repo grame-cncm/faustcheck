@@ -67,15 +67,17 @@ there).
    rule live in `baseline`: a deviation not accepted fails, an entry no
    longer needed is listed, `--write-baseline` keeps the written reasons and
    marks the new ones `TODO`. Never weaken the rule to make a project pass.
-7. **Versioning**: raise `__version__` in `faustcheck/__init__.py` and
-   `version` in `pyproject.toml` together (MAJOR for a change a project must
-   follow: an option, a default, a result format; MINOR for an addition;
-   PATCH for a fix that keeps every verdict).
+7. **Versioning**: raise `__version__` in `faustcheck/__init__.py`, the only
+   place the version is written (`setup.cfg` reads it): MAJOR for a change a
+   project must follow (an option, a default, a result format), MINOR for an
+   addition, PATCH for a fix that keeps every verdict. A tag `vX.Y.Z` pushed
+   to GitHub publishes it on PyPI (README.md, *Releasing*): tag only when the
+   user asks.
 
 ## Git
 
-- The repository is local (no remote) until the user publishes it. Commit
-  only when the user asks; never add a remote, push or tag on your own.
+- github.com/grame-cncm/faustcheck, published on PyPI. Commit only when the
+  user asks; never push or tag on your own: a pushed tag is a release.
 - Linear history: no merge commits; one commit per coherent change.
 - Name the files you stage, never `git add -A` or `git commit -a`; never
   commit `build/`, `__pycache__/`, `*.egg-info/` or a report written by a run.
