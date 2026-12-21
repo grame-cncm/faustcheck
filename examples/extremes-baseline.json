@@ -1,0 +1,8 @@
+{
+ "comment": "Accepted deviations of `python -m faustcheck extremes`, each with its reason.",
+ "accepted": {
+  "comb_test": {
+   "max": "the feedback reaches 1.2 at the top of the slider: the comb grows by design"
+  }
+ }
+}

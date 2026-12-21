@@ -1,0 +1,165 @@
+"""faustcheck's tests: python -m unittest discover -s tests (from the repository root).
+
+The unit tests need numpy only. The suites run on examples/faustcheck.json
+when a faustprobe of December 2026 is found ($FAUSTPROBE_CPP, $FAUSTPROBE,
+the PATH...); they are skipped otherwise, saying why.
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, REPO)
+
+from faustcheck import baseline, cases, harness, project, suites  # noqa: E402
+
+EXAMPLE = os.path.join(REPO, "examples", "faustcheck.json")
+
+
+class ProjectTest(unittest.TestCase):
+    def test_defaults_and_options(self):
+        with tempfile.TemporaryDirectory() as root:
+            p = project.configure(root)
+            self.assertEqual(p.includes, [os.path.abspath(root)])
+            self.assertEqual(p.include_options(), ["-I", os.path.abspath(root)])
+            self.assertEqual(p.rel(os.path.join(root, "a", "b.dsp")), os.path.join("a", "b.dsp"))
+            self.assertIs(project.get(), p)
+            self.assertIsNone(p.arch)
+            with self.assertRaises(ValueError):
+                project.configure(root, faustprobe="python")
+
+
+class BaselineTest(unittest.TestCase):
+    def test_stale_and_merge(self):
+        entries = {"a_test": {"min": "why", "max": "why"}}
+        found = {"a_test": {"min": "peak 1e9"}, "b_test": {"max": "not finite"}}
+        self.assertEqual(baseline.stale(entries, found), ["a_test: max"])
+        merged = baseline.merge(found, entries)
+        self.assertEqual(merged["a_test"], {"min": "why"})
+        self.assertTrue(merged["b_test"]["max"].startswith("TODO"))
+
+    def test_kinds(self):
+        old = {"a_test": {"kinds": ["drift"], "reason": "why"}}
+        results = {"a_test": {"drift": "second 60", "growth": "peak"}, "b_test": {}}
+        problems, stale = baseline.judge_kinds(results, old, "long-baseline.json")
+        self.assertEqual(problems, ["a_test: growth: peak"])
+        self.assertEqual(stale, [])
+        problems, stale = baseline.judge_kinds({"a_test": {}}, old, "long-baseline.json")
+        self.assertEqual(len(stale), 1)
+
+
+class CasesTest(unittest.TestCase):
+    def write(self, tmp, conf):
+        path = os.path.join(tmp, "faustcheck.json")
+        with open(path, "w") as f:
+            json.dump(conf, f)
+        return path
+
+    def test_cases_and_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            open(os.path.join(tmp, "voice.dsp"), "w").close()
+            path = self.write(tmp, {"includes": ["."], "faustprobe": "rust",
+                                    "cases": [{"dsp": "voice.dsp"},
+                                              {"dsp": "voice.dsp", "process": "chorus"}]})
+            conf, found = cases.load(path)
+            self.assertEqual([c.name for c in found], ["voice", "chorus"])
+            self.assertEqual(found[1][1], "chorus")
+            self.assertEqual(project.get().faustprobe, "rust")
+            self.assertEqual(cases.baseline_path(conf, "long"),
+                             os.path.join(project.get().root, "long-baseline.json"))
+
+    def test_names_given_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self.write(tmp, {"cases": [{"dsp": "a/x.dsp"}, {"dsp": "b/x.dsp"}]})
+            with self.assertRaises(ValueError):
+                cases.load(path)
+
+    def test_unknown_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ValueError):
+                cases.load(self.write(tmp, {"case": []}))
+
+
+class SuitesTest(unittest.TestCase):
+    args = types.SimpleNamespace(warmup=2, growth=100.0, drift=1e-2, early=8, floor=1e-5)
+
+    @staticmethod
+    def rows(rms, peak=None, nonfinite=None, subnormal=None):
+        return [(s, (peak or {}).get(s, 0.5), r, 1 if nonfinite == s else 0,
+                 s * 48000 if nonfinite == s else -1, (subnormal or {}).get(s, 0)) for s, r in enumerate(rms)]
+
+    def test_long_quiet(self):
+        same = [0.3] * 30
+        self.assertEqual(suites.long_analyse(self.rows(same), self.rows(same), self.args), {})
+
+    def test_long_drift(self):
+        double = [0.3] * 30
+        single = [0.3] * 15 + [0.32] * 15
+        found = suites.long_analyse(self.rows(single), self.rows(double), self.args)
+        self.assertEqual(list(found), ["drift"])
+        self.assertIn("second 15", found["drift"])
+
+    def test_long_constant_gap_is_not_a_drift(self):
+        double = [0.3] * 30
+        single = [0.31] * 30  # the same gap from the start: a precision matter
+        self.assertEqual(suites.long_analyse(self.rows(single), self.rows(double), self.args), {})
+
+    def test_long_growth_nonfinite_subnormal(self):
+        rows = self.rows([0.3] * 30, peak={20: 80.0}, nonfinite=25, subnormal={5: 12})
+        found = suites.long_analyse(rows, self.rows([0.3] * 30), self.args)
+        self.assertEqual(sorted(found), ["growth", "nonfinite", "subnormal"])
+
+    def test_extremes_settings(self):
+        one = [(0, 0.0, 1.0, 0.5, "gain")]
+        self.assertEqual([k for k, _ in suites.extremes_settings(one)], ["min", "max"])
+        two = one + [(1, 20.0, 2000.0, 440.0, "freq")]
+        self.assertEqual([k for k, _ in suites.extremes_settings(two)],
+                         ["min", "max", "min:0", "max:0", "min:1", "max:1"])
+        self.assertEqual(suites.reinit_key(44100, 192000), "192000after44100")
+
+
+class ExampleTest(unittest.TestCase):
+    """The three suites on examples/faustcheck.json, through `python -m faustcheck`."""
+
+    @classmethod
+    def setUpClass(cls):
+        cases.load(EXAMPLE)
+        harness.find.cache_clear()
+        cls.probe, why = harness.find()
+        if why:
+            raise unittest.SkipTest(why)
+
+    def run_suite(self, *argv):
+        return subprocess.run([sys.executable, "-m", "faustcheck", *argv], cwd=REPO,
+                              capture_output=True, text=True, timeout=600)
+
+    def test_list(self):
+        r = self.run_suite("list", EXAMPLE)
+        self.assertEqual([line.split("\t")[0] for line in r.stdout.splitlines()],
+                         ["filter_test", "adsr_test", "comb_test"])
+
+    def test_extremes_accepts_the_comb(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = os.path.join(tmp, "r.json")
+            r = self.run_suite("extremes", EXAMPLE, "--faustprobe", self.probe, "--json", report)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(report) as f:
+                results = {res["test"]: res for res in json.load(f)["results"]}
+            self.assertIn("fail", results["comb_test"]["runs"]["max@44100"])
+            self.assertNotIn("fail", results["filter_test"]["runs"]["max@44100"])
+
+    def test_reinit_and_long(self):
+        r = self.run_suite("reinit", EXAMPLE, "--faustprobe", self.probe)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        r = self.run_suite("long", EXAMPLE, "--faustprobe", self.probe, "--seconds", "12")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

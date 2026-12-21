@@ -1,0 +1,4 @@
+# The metadata is in setup.cfg, which setuptools 58 (Python 3.9 of Xcode) reads too.
+[build-system]
+requires = ["setuptools>=58"]
+build-backend = "setuptools.build_meta"

@@ -1,0 +1,146 @@
+# Porting method: what a port to Faust checks, and with what
+
+A port rewrites in Faust an instrument or an effect that exists elsewhere: a
+C++ engine, a firmware, a Cmajor patch, a gen~ export, a plugin. Two
+questions decide whether it is done, and they need different tools:
+
+1. **Does it sound like the original?** That is the port's own business: its
+   reference, its tolerances, its cases. faustcheck does not answer it.
+2. **Does it hold as a Faust program?** At every setting, after a second
+   `init()`, for minutes, in single precision, at 44.1 and 192 kHz. These
+   questions are the same for every port, and before December 2026 no port
+   asked all of them (audit of the test harnesses, December 2026: no port
+   measured a drift, only one counted subnormals, none pushed every slider to
+   its bounds, none had a baseline). faustcheck asks them from a case file.
+
+This page says what to check in each layer, which faustprobe to render with,
+and which `make` targets a port gets.
+
+## 1. Fidelity to the original: the port's own checks
+
+Keep these in the port's repository; faustcheck only provides the plumbing
+(`faustcheck.probe`, `faustcheck.metrics`, `faustcheck.baseline`):
+
+- **A reference render** from the original: its C++ built with
+  `-ffp-contract=off` (a fused multiply-add changes the last bits, then the
+  chaotic parts), its Cmajor (`cmaj render`), its gen~ export with its noise
+  made deterministic.
+- **A tolerance in dB of the reference's peak**, written once, with its
+  reason (−60 dB for a synthesizer whose oscillators are free to drift by an
+  ulp, −180 dB for a bit-exact translation), and the first frame beyond it.
+- **A fallback for chaotic references**: when a perturbation of 1e-9 already
+  moves the reference beyond the tolerance (feedback FM, a self-oscillating
+  filter), compare descriptors (`faustprobe --describe`: loudness, attack,
+  decay, centroid) to the spread of a few perturbed references instead of
+  samples.
+- **The cases**: presets, notes, scenarios: what the original is used for.
+
+## 2. Robustness as a Faust program: faustcheck's suites
+
+A case file at the root of the port (`faustcheck/cases.py` documents it)
+names its programs; a voice is checked alone, as faustprobe renders it, and
+the effect apart:
+
+```json
+{
+ "comment": "The voice and the effect of the port",
+ "includes": ["dsp"],
+ "faustprobe": "rust",
+ "cases": [{"dsp": "dsp/voice.dsp", "name": "voice"},
+           {"dsp": "dsp/effect.dsp", "name": "effect"}],
+ "baselines": {"extremes": "tests/extremes-baseline.json",
+               "reinit": "tests/reinit-baseline.json",
+               "long": "tests/long-baseline.json"}
+}
+```
+
+Each case is rendered with its inputs at zero and every button and checkbox
+(a voice's `gate`) pressed for the first half of the render. Then:
+
+| Suite | What it catches | Cost (TX81Z voice + effect, C++ port) |
+|---|---|---|
+| `extremes` | a slider or entry at a bound, alone or with all the others, that makes the output non-finite or 100 times louder than the default (a division by a bound, a filter unstable at its highest frequency, a feedback reaching 1) | 220 renders, 2 s |
+| `reinit` | a state `instanceClear()` misses, a table filled at the first rate: a host that changes rate gets another sound than a fresh instance | 6 renders, 1 s |
+| `long` | in two minutes at 192 kHz, `-single` against `-double`: a non-finite sample, a growth, subnormal outputs (a CPU cost on hosts without flush-to-zero), a drift (a float phase or counter, a sliding sum, a rotation that loses its amplitude) | 4 renders, 3 s |
+
+On a first run, a port usually finds something. The TX81Z port, tried in
+December 2026, passed `extremes` and `reinit`, and its voice failed `long`:
+with the gate held and the default controls it decays to 3e-33 and outputs
+727 534 subnormal samples in ten seconds of `-single`, with faust-rs and
+with libfaust alike. Each failure is either fixed, or accepted in the
+suite's baseline with its reason (`--write-baseline` marks a new entry
+`TODO`; a reason is written by hand). A fix that makes an entry unnecessary
+removes it: faustcheck lists the entries no longer needed.
+
+Also run, once per change of the DSP, faustprobe's own checks:
+`faustprobe --check all` (`block`: the output does not depend on the block
+size; `reset`: `instanceClear()` restores the first render; `width`: the
+render in the other precision agrees; `determinism`: a second compilation, rendered
+in another process, gives the same samples).
+
+## 3. Which faustprobe renders
+
+The three implementations answer the same options (a faustprobe change goes
+into all three in the same batch), but they are three compilers. Choose the
+one that builds what the port ships, in its case file (`"faustprobe"`):
+
+| The port ships | Render with | Why |
+|---|---|---|
+| a faust-rs program (native, `faust-rs -cn`) | `rust` (faust-rs, Cranelift) | the compiler the users run |
+| C++ from `faust` (JUCE, a plugin, an embedded target) | `c++` (the C++ port: libfaust, LLVM JIT) | libfaust's front end and its signal normalization |
+| a web page (faustwasm) | `typescript` | the WebAssembly the page runs |
+| nothing in particular | `any` | whichever is installed |
+
+The renderer matters in `-single`, and for `long` above all. The LLVM
+backend does not write the smoothers of `si.smoo` by their error as the C
+and C++ generators do (Faust 727996a11), so a long `-single` render of a
+program with a smoothed frequency drifts with the C++ port where the C++
+build does not; and a C++ build at `-O2` on arm64 fuses multiply-adds,
+which none of the faustprobes does. A port whose product is C++ code
+checks its long renders with its own build too, or accepts the backend's
+drifts with that reason. faustlibraries, whose product is the C++ that
+`faust` generates, renders `extremes` and `reinit` with the C++ port and
+`long` with its AOT build.
+
+## 4. The make targets
+
+```make
+FAUSTCHECK ?= python3 -m faustcheck
+
+check-extremes:
+	$(FAUSTCHECK) extremes faustcheck.json --json test-results/extremes.json
+check-reinit:
+	$(FAUSTCHECK) reinit faustcheck.json --json test-results/reinit.json
+check-long:
+	$(FAUSTCHECK) long faustcheck.json --json test-results/long.json
+check-robust: check-extremes check-reinit check-long
+```
+
+`check-robust` belongs next to the port's fidelity target (`check`,
+`parity`, `compare`): both run before a commit that changes the DSP. A
+`-k REGEX` restricts a run to some cases; `--seconds`, `--rate` and the other
+options of a suite can be set for a project in the case file's `options`.
+
+## 5. What a port has to install
+
+```bash
+python3 -m pip install -e ../faustcheck   # Xcode's Python 3.9: --user --no-build-isolation
+```
+
+and the faustprobe of its case file (README.md, *Install*). A port that
+must stay free of a Python dependency (a reference implementation for an
+article) keeps its own scripts: faustcheck is for the ports that are
+maintained.
+
+## 6. Not yet in faustcheck
+
+The audit planned more suites than the three above; they are still
+faustlibraries scripts (`scripts/check_*.py`), built for its tests:
+
+- **jumps**: the sliders jumping between their bounds during the render;
+- **sample rate**: spectrum, level and decay that must not move from 44.1
+  to 192 kHz, the noises made rate-independent first;
+- **reference with a chaos fallback**: section 1, written once.
+
+A port that needs one now writes it with faustcheck's modules; when two
+ports have written it, it moves here.

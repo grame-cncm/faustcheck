@@ -1,0 +1,144 @@
+# faustcheck
+
+Checks for Faust code, shared by the projects that write it: the Faust
+standard libraries (faustlibraries) first, then the ports of instruments and
+effects to Faust. A pure Python package; it needs `numpy`, `faust`, and for
+the suites one of the three implementations of `faustprobe`.
+
+It was born in faustlibraries (`scripts/faustcheck/`, December 2026), where
+a dozen scripts each rewrote the same build, baseline, runner and faustprobe
+code. It left it so that a port gets, from a case file and nothing else, the
+checks the libraries have: controls at their extremes, a second `init()`, and
+long renders in single and double precision.
+
+## Install
+
+```bash
+python3 -m pip install -e ~/Developpements/faustcheck
+```
+
+With the Python 3.9 of Xcode (`/usr/bin/python3`, pip 21.2, setuptools 58),
+the editable install goes through `setup.py develop` and needs
+`--user --no-build-isolation`:
+
+```bash
+python3 -m pip install --user --no-build-isolation -e ~/Developpements/faustcheck
+```
+
+and one faustprobe of December 2026 or later (it needs `--segment`,
+`--check reinit=`, `--points`, `--non-finite`):
+
+| Implementation | Where | Found through |
+|---|---|---|
+| C++ port (libfaust, LLVM JIT) | `tools/faustprobe` in the Faust repository: `make -C tools/faustprobe`; its libfaust must contain commit `407e4d962` | `--faustprobe`, `$FAUSTPROBE_CPP`, `faustprobe-cpp` on the `PATH` |
+| faust-rs | `cargo build --release -p cranelift-ffi --bin faustprobe` | `--faustprobe`, `$FAUSTPROBE`, `$FAUST_RS/target/release/faustprobe`, the `PATH` |
+| TypeScript (faustwasm) | `@grame/faustprobe` | `--faustprobe`, `$FAUSTPROBE_TS`, the `PATH` |
+
+faustcheck reads the provenance of the faustprobe it finds
+(`faustprobe -v --format json`), refuses one that lacks an option the suites
+use, and, for the C++ port, checks its libfaust on `ma.isnan` and `ma.isinf`
+in `-single`.
+
+## A project's checks in one file
+
+A port describes its programs in a case file, `faustcheck.json` at its
+root (`faustcheck/cases.py` documents every key):
+
+```json
+{
+ "comment": "The voices and effects of the port",
+ "includes": ["faust"],
+ "faustprobe": "rust",
+ "tests": "faust/*_tests.dsp",
+ "cases": [{"dsp": "faust/main.dsp", "name": "main"}],
+ "baselines": {"extremes": "tests/extremes-baseline.json",
+               "reinit": "tests/reinit-baseline.json",
+               "long": "tests/long-baseline.json"}
+}
+```
+
+then:
+
+```bash
+python -m faustcheck list     faustcheck.json   # the cases
+python -m faustcheck extremes faustcheck.json   # controls at their bounds, all and one by one
+python -m faustcheck reinit   faustcheck.json   # a second init() equals a fresh instance
+python -m faustcheck long     faustcheck.json   # 2 minutes at 192 kHz, single against double
+```
+
+Each prints what fails and what its baseline accepts, lists the baseline
+entries no longer needed, and exits with 1 on a failure. `-k REGEX` selects
+cases; `--json FILE` writes every run; `--write-baseline` records the
+current deviations, keeping the reasons already written and marking the new
+ones `TODO`: a reason is written by hand, never left as `TODO`.
+`examples/faustcheck.json` is a small project, with an accepted deviation.
+`docs/porting-method.md` says what a port should check, and with what.
+
+## What each suite judges
+
+`faustcheck/suites.py` gives the details; in short, for each case, rendered
+with the inputs at zero, every button and checkbox pressed for the first
+half of the render:
+
+- **extremes**: every slider and number entry at its minimum, then at its
+  maximum, then each alone at each bound, at 44.1 and 192 kHz: the output
+  must stay finite, and its peak within 100 times the larger of 1 and the
+  default render's peak;
+- **reinit**: 48 kHz after 48 kHz, 192 kHz after 44.1 kHz and 44.1 kHz
+  after 192 kHz: the render after a second `init()` must equal a fresh
+  instance's, sample for sample (a state `instanceClear()` misses, a table
+  filled at the first rate);
+- **long**: two minutes at 192 kHz in `-single` and `-double`, per second: a
+  non-finite sample, a peak growing beyond 100 times that of the first two
+  seconds, subnormal outputs, or a single/double RMS gap that grows beyond
+  1% (a float counter stopping at 2^24, a sliding sum accumulating its
+  rounding, an undamped rotation losing its amplitude).
+
+A render that is not finite with the default controls is not judged by
+extremes and reinit: that is a precision check's business.
+
+**The implementation matters in `-single`.** The LLVM backend (the C++ port)
+does not write the smoothers by their error as the C and C++ generators do
+(Faust 727996a11), so that a long `-single` render of a program with a
+smoothed frequency drifts where the C++ build does not; and a C++ build at
+`-O2` on arm64 fuses multiply-adds, which faustprobe does not. A project
+whose product is C++ code checks its long renders with its own build
+(faustlibraries does, with `faustcheck.build`), or accepts the backend's
+drifts in its baseline with that reason.
+
+## The modules
+
+| Module | Contents |
+|---|---|
+| `project` | the project checked: root, `-I` directories, test files, sources that invalidate a build, architecture, faustprobe implementation; `configure()` once |
+| `cases`, `__main__` | the case file and `python -m faustcheck` |
+| `suites` | the generic checks: `extremes`, `reinit`, `long` (`long_rows`, `long_analyse`) |
+| `harness` | a test rendered by faustprobe with the schedule of faustlibraries' harnesses; finding and checking faustprobe; the controls in the order of the user interface (`faust -json`), their exact values (faustprobe) |
+| `baseline` | the two baseline formats, `{"comment", "accepted": {case: {key: reason}}}` and `{case: {"kinds", "reason"}}`, and their rule |
+| `runner` | the options, thread pool, verdict loop, `--json` report and exit status of a script that checks every test |
+| `specs` | the `*_test` definitions of the project's test files, `-k`; the symbols of faustlibraries' split JSON export |
+| `build` | the AOT build of a test with the project's architecture, stamped with its commands and compiler versions, and its renders |
+| `tools`, `probe` | faust-rs's faustprobe: finding it, running it from a directory without libraries, its JSON, `.npy` and `--freqresp` |
+| `metrics` | spectral peak, cents, RMS, alias ratio |
+
+A script of a project configures it, then uses the modules:
+
+```python
+import faustcheck
+faustcheck.configure(root=ROOT, includes=[ROOT, ROOT / "dx7"],
+                     sources=["*.lib", "dx7/*.lib"], tests="tests/*.dsp",
+                     arch=ROOT / "arch" / "precision_arch.cpp",
+                     build_dir=ROOT / "tests" / "build-precision", faustprobe="c++")
+from faustcheck import runner, suites
+```
+
+## Changing faustcheck
+
+A change here is a change in every project that uses it: it must keep their
+verdicts. Run the tests (`python -m unittest discover -s tests`, with a
+faustprobe for the suites), then, in faustlibraries, record the output and
+the `--json` report of each `make` target that uses the package before the
+change and after, and compare them. That is how the package was extracted,
+in December 2026. Every option of faustprobe it relies on exists in the
+three implementations (a faustprobe change goes into all three in the same
+batch): when one is added, add it to `harness._NEEDED`.

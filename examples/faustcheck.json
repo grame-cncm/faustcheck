@@ -1,0 +1,8 @@
+{
+ "comment": "An example project: the *_test definitions of demo.dsp, rendered by any faustprobe",
+ "faustprobe": "any",
+ "tests": "*.dsp",
+ "baselines": {
+  "extremes": "extremes-baseline.json"
+ }
+}
