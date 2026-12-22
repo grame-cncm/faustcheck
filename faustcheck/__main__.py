@@ -1,6 +1,7 @@
 """python -m faustcheck SUITE CASES.json: a generic check over the cases of a project.
 
     python -m faustcheck extremes faustcheck.json [-k REGEX] [--json FILE] [--write-baseline]
+    python -m faustcheck jumps    faustcheck.json
     python -m faustcheck reinit   faustcheck.json
     python -m faustcheck long     faustcheck.json [--seconds 120 --rate 192000]
     python -m faustcheck list     faustcheck.json
@@ -23,15 +24,21 @@ import time
 
 from . import baseline, cases, harness, runner, suites
 
-SUITES = ("extremes", "reinit", "long", "list")
+SUITES = ("extremes", "jumps", "reinit", "long", "list")
 
 
 def _options(p, suite):
-    if suite == "extremes":
+    if suite in ("extremes", "jumps"):
         p.add_argument("--rates", default="44100,192000", help="comma-separated sample rates")
         p.add_argument("--seconds", type=float, default=1.0)
         p.add_argument("--growth", type=float, default=100.0,
-                       help="the peak a setting may reach, in times the larger of 1 and the default's")
+                       help="the peak a setting may reach, in times the larger of 1 and the default's"
+                            + (" and the held bounds'" if suite == "jumps" else ""))
+    if suite == "jumps":
+        p.add_argument("--block", type=int, default=512)
+        p.add_argument("--together", dest="alone", action="store_false", default=True,
+                       help="the controls jumping together only, not each alone: one compilation per "
+                            "rate instead of one per control (a case's options: {\"alone\": false})")
     elif suite == "reinit":
         p.add_argument("--seconds", type=float, default=1.0)
         p.add_argument("--block", type=int, default=512)
@@ -46,7 +53,7 @@ def _options(p, suite):
                        help="seconds after the warm-up whose gap the later ones are compared with")
         p.add_argument("--floor", type=float, default=1e-5, help="RMS below which a second is silence")
         p.add_argument("--timeout", type=int, default=1800, help="seconds per render")
-    if suite in ("extremes", "reinit"):
+    if suite in ("extremes", "jumps", "reinit"):
         p.add_argument("--precision", choices=("single", "double"), default="single")
 
 
@@ -77,6 +84,14 @@ def main(argv=None):
     if args.write_baseline and args.filter:
         p.error("--write-baseline needs a run over all cases")
     selected = [c for c in all_cases if not args.filter or re.search(args.filter, c.name)]
+    for c in all_cases:
+        for s in c.options:
+            if s not in SUITES:
+                p.error(f"case {c.name}: options of an unknown suite {s}")
+        try:
+            _case_args(c, suite, args)
+        except ValueError as e:
+            p.error(str(e))
     if suite == "list":
         for c in selected:
             print(f"{c.name}\t{c[0]}\t{c[1]}")
@@ -86,22 +101,22 @@ def main(argv=None):
     if why:
         print(f"faustcheck {suite}: {why}", file=sys.stderr)
         return 2
-    if suite == "extremes":
+    if suite in ("extremes", "jumps"):
         args.rates = [int(r) for r in str(args.rates).split(",")]
     args.baseline = args.baseline or cases.baseline_path(conf, suite)
     t0 = time.time()
     if suite == "long":
         return _long(selected, args, t0)
 
-    check = suites.extremes if suite == "extremes" else suites.reinit
+    check = {"extremes": suites.extremes, "jumps": suites.jumps, "reinit": suites.reinit}[suite]
 
     def named(case, a):
-        res = check(case, a)
+        res = check(case, _case_args(case, suite, a))
         res["test"] = case.name
         return res
 
     entries = baseline.accepted(args.baseline)
-    if suite == "extremes":
+    if suite in ("extremes", "jumps"):
         setting, where = (lambda k: k.split("@")[0]), (lambda k, r: f"{r.get('what', '')} at {k.split('@')[1]} Hz")
     else:
         setting, where = (lambda k: k), (lambda k, r: k)
@@ -114,14 +129,27 @@ def main(argv=None):
     skipped = sum(1 for r in results for run in r.get("runs", {}).values() if "skip" in run)
     print(f"\n[{suite}] {len(selected)} cases, {runs} runs by {harness.describe(args)} in "
           f"{time.time() - t0:.0f} s: {len(set(failures))} failed"
-          + (f", {skipped} not judged (a render not finite)" if skipped else ""))
+          + (f", {skipped} not judged ({'a held bound' if suite == 'jumps' else 'a render'} not finite)"
+             if skipped else ""))
     return runner.exit_status(failures, args)
+
+
+def _case_args(case, suite, args):
+    """ARGS with CASE's own options of SUITE (the case file's `options` of a case)."""
+    own = case.options.get(suite)
+    if not own:
+        return args
+    unknown = set(own) - set(vars(args))
+    if unknown:
+        raise ValueError(f"case {case.name}: unknown option(s) of {suite}: {', '.join(sorted(unknown))}")
+    return argparse.Namespace(**{**vars(args), **own})
 
 
 def _long(selected, args, t0):
     results = {}
     with cf.ThreadPoolExecutor(args.jobs) as pool:
-        for case, (_, found) in zip(selected, pool.map(lambda c: suites.long(c, args), selected)):
+        for case, (_, found) in zip(selected, pool.map(lambda c: suites.long(c, _case_args(c, "long", args)),
+                                                       selected)):
             results[case.name] = found
     if args.json:
         with open(args.json, "w") as f:

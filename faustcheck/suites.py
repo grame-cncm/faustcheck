@@ -12,6 +12,18 @@ faustcheck` runs them over the cases of a project (faustcheck.cases).
   a non-finite output, or a peak beyond GROWTH times the larger of 1 and the
   default render's peak, fails. ARGS: probe, precision, rates, seconds,
   growth, faust.
+- `jumps`: the sliders and number entries jumping between their bounds during
+  the render, at its eighths (default, max, min, max, min, max, min,
+  default): all together, then each alone. A non-finite output fails, or a
+  peak beyond GROWTH times the larger of 1, the default render's peak and the
+  peaks of the renders held at the same bounds (those of `extremes`): a jump
+  to a gain at its maximum raises the level as much as the held maximum does,
+  an instability by orders of magnitude. A run whose held bounds are not
+  finite is not judged (`extremes` reports it). ARGS: probe, precision,
+  rates, seconds, block, growth, faust, and alone (default true; false: the
+  controls jumping together only, one compilation per rate instead of one
+  per control, for a program with hundreds of controls that takes minutes to
+  compile).
 - `reinit`: an instance initialized at R0, run, then initialized again at R
   must equal a fresh one at R, sample for sample (faustprobe --check
   reinit=R0), for the pairs of REINIT_PAIRS. ARGS: probe, precision,
@@ -56,61 +68,166 @@ def extremes_settings(ctrls):
     return s
 
 
+def _ranged(spec, args):
+    """(every control of SPEC, its sliders and number entries with their exact init,
+    min and max, those as CTRLS tuples (index, min, max, init, label))."""
+    listed = harness.controls(spec, args)
+    ranged = [c for c in listed if c["kind"] in ("slider", "nentry")]
+    if ranged:
+        ranged = harness.values(args.probe, spec, ranged, args.precision)
+    ctrls = [(i, c["min"], c["max"], c["init"], c["path"].rsplit("/", 1)[-1]) for i, c in enumerate(ranged)]
+    return listed, ranged, ctrls
+
+
+def _held(spec, args, listed, ranged, keys, sr):
+    """The peaks of the renders held at the settings KEYS (`min`, `max:3`...) at rate SR,
+    the default first, by one faustprobe --points run: [peak or None when not finite],
+    or raises RuntimeError with the run's error."""
+    frames = int(round(sr * args.seconds))
+    with tempfile.TemporaryDirectory() as tmp:
+        points = os.path.join(tmp, "settings.csv")
+        with open(points, "w") as f:
+            f.write(",".join(c["path"] for c in ranged) + "\n")
+            f.write(",".join(repr(c["init"]) for c in ranged) + "\n")
+            for key in keys:
+                bound = "max" if key.startswith("max") else "min"
+                only = int(key.split(":")[1]) if ":" in key else None
+                f.write(",".join(repr(c[bound] if only in (None, i) else c["init"])
+                                 for i, c in enumerate(ranged)) + "\n")
+        doc, r = harness.run_json(args.probe, spec, [
+            "--in", "zero", "--block", "512", "-n", str(frames), "--sr", str(sr),
+            "--non-finite", "report", *harness.switches(listed, frames),
+            "--points", points, "--reduce", "peak"], args.precision)
+    if doc is None:
+        raise RuntimeError(harness.error_of(r))
+    return [None if out["non_finite"] is not None or not out["peak"] else max(float(v) for v in out["peak"])
+            for out in doc["runs"]]
+
+
 def extremes(spec, args):
     """The settings of SPEC: one faustprobe --points run per rate, its first row the
     default setting, then a row per setting. {"test", "file", "controls", "runs":
     {"KEY@RATE": {"what", "peak" | "fail"}}}, or with "error"."""
     res = _result(spec)
     try:
-        listed = harness.controls(spec, args)
-        ranged = [c for c in listed if c["kind"] in ("slider", "nentry")]
-        if ranged:
-            ranged = harness.values(args.probe, spec, ranged, args.precision)
+        listed, ranged, ctrls = _ranged(spec, args)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
         res["error"] = str(e)
         return res
-    ctrls = [(i, c["min"], c["max"], c["init"], c["path"].rsplit("/", 1)[-1]) for i, c in enumerate(ranged)]
     res["controls"] = len(ctrls)
     if not ctrls:
         return res
     sets = extremes_settings(ctrls)
-    with tempfile.TemporaryDirectory() as tmp:
-        points = os.path.join(tmp, "settings.csv")
-        with open(points, "w") as f:
-            f.write(",".join(c["path"] for c in ranged) + "\n")
-            f.write(",".join(repr(c["init"]) for c in ranged) + "\n")
-            for key, _ in sets:
-                bound = "max" if key.startswith("max") else "min"
-                only = int(key.split(":")[1]) if ":" in key else None
-                f.write(",".join(repr(c[bound] if only in (None, i) else c["init"])
-                                 for i, c in enumerate(ranged)) + "\n")
-        for sr in args.rates:
-            frames = int(round(sr * args.seconds))
+    for sr in args.rates:
+        try:
+            default, *peaks = _held(spec, args, listed, ranged, [key for key, _ in sets], sr)
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
+            res["error"] = str(e)
+            return res
+        if default is None:
+            continue  # not finite with the default controls: a precision check judges it
+        limit = args.growth * max(default, 1.0)
+        for (key, what), peak in zip(sets, peaks):
+            run = {"what": what}
+            if peak is None:
+                run["fail"] = "not finite"
+            else:
+                run["peak"] = peak
+                if peak > limit:
+                    run["fail"] = f"peak {peak:.3g} > {args.growth:g} x max(1, default {limit / args.growth:.3g})"
+            res["runs"][f"{key}@{sr}"] = run
+    return res
+
+
+# ---------------------------------------------------------------------------
+# jumps
+
+# the bound of each eighth of a jump run: 0 the default, 1 the maximum, -1 the minimum
+JUMP_BOUNDS = (0, 1, -1, 1, -1, 1, -1, 0)
+
+
+def jumps_settings(ctrls, alone=True):
+    """The jump runs of CTRLS (as extremes_settings takes them): (key, the held
+    settings of the same bounds, readable name); each control alone too when
+    ALONE."""
+    s = [("jump", ("min", "max"), "all jumping")]
+    if alone and len(ctrls) > 1:
+        for i, lo, hi, _, label in ctrls:
+            s.append((f"jump:{i}", (f"min:{i}", f"max:{i}"), f"{label} jumping {lo:g} .. {hi:g}"))
+    return s
+
+
+def jump_schedule(ranged, frames, only=None):
+    """The faustprobe --at options of a jump run over FRAMES: at frame FRAMES * k // 8,
+    the controls of RANGED (the ONLY-th alone when given) go to the bound of eighth k."""
+    out = []
+    for k in range(1, 8):
+        for i, c in enumerate(ranged):
+            if only in (None, i):
+                v = c["init"] if JUMP_BOUNDS[k] == 0 else (c["max"] if JUMP_BOUNDS[k] > 0 else c["min"])
+                out += ["--at", str(frames * k // 8), f"{c['path']}={v!r}"]
+    return out
+
+
+def jumps(spec, args):
+    """The jump runs of SPEC at each rate: one faustprobe run per run, and one --points
+    run for the default and the held bounds. {"test", "file", "controls", "runs":
+    {"KEY@RATE": {"what", "peak" | "fail" | "skip" | "error"}}}, or with "error"."""
+    res = _result(spec)
+    try:
+        listed, ranged, ctrls = _ranged(spec, args)
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        res["error"] = str(e)
+        return res
+    res["controls"] = len(ctrls)
+    if not ctrls:
+        return res
+    sets = jumps_settings(ctrls, getattr(args, "alone", True))
+    held = sorted({h for _, bounds, _ in sets for h in bounds}, key=lambda h: (":" in h, h))
+    for sr in args.rates:
+        frames = int(round(sr * args.seconds))
+        try:
+            default, *peaks = _held(spec, args, listed, ranged, held, sr)
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
+            res["error"] = str(e)
+            return res
+        if default is None:
+            continue  # not finite with the default controls: a precision check judges it
+        peak_of = dict(zip(held, peaks))
+        for key, bounds, what in sets:
+            run = {"what": what}
+            bounds = [peak_of[h] for h in bounds]
+            if any(b is None for b in bounds):
+                run["skip"] = "a held bound is not finite (extremes)"
+                res["runs"][f"{key}@{sr}"] = run
+                continue
+            only = int(key.split(":")[1]) if ":" in key else None
             try:
                 doc, r = harness.run_json(args.probe, spec, [
-                    "--in", "zero", "--block", "512", "-n", str(frames), "--sr", str(sr),
-                    "--non-finite", "report", *harness.switches(listed, frames),
-                    "--points", points, "--reduce", "peak"], args.precision)
+                    "--in", "zero", "--block", str(args.block), "-n", str(frames), "--sr", str(sr),
+                    "--quiet", "--non-finite", "report", *harness.switches(listed, frames),
+                    *jump_schedule(ranged, frames, only)], args.precision)
             except subprocess.TimeoutExpired as e:
-                res["error"] = str(e)
-                return res
+                res["runs"][f"{key}@{sr}"] = {"what": what, "error": str(e)}
+                continue
             if doc is None:
-                res["error"] = harness.error_of(r)
-                return res
-            default, *rows = doc["runs"]
-            if default["non_finite"] is not None or not default["peak"]:
-                continue  # not finite with the default controls: a precision check judges it
-            limit = args.growth * max(max(float(v) for v in default["peak"]), 1.0)
-            for (key, what), out in zip(sets, rows):
-                run = {"what": what}
-                if out["non_finite"] is not None:
-                    run["fail"] = "not finite"
-                else:
-                    peak = max(float(v) for v in out["peak"])
-                    run["peak"] = peak
-                    if peak > limit:
-                        run["fail"] = f"peak {peak:.3g} > {args.growth:g} x max(1, default {limit / args.growth:.3g})"
-                res["runs"][f"{key}@{sr}"] = run
+                res["runs"][f"{key}@{sr}"] = {"what": what, "error": harness.error_of(r)}
+                continue
+            out = doc["runs"][0]
+            if out["non_finite"] is not None:
+                at = out["non_finite"]["frame"]
+                run["fail"] = f"not finite from frame {at} (segment {at * 8 // frames})"
+            else:
+                chans = out["channels"]
+                top = max((c["peak"] for c in chans if c["peak"] is not None), default=0.0)
+                ref = max([1.0, default] + bounds)
+                run["peak"] = top
+                if top > args.growth * ref:
+                    at = max((c for c in chans if c["peak"] is not None), key=lambda c: c["peak"])["peak_at"]
+                    run["fail"] = (f"peak {top:.3g} (segment {at * 8 // frames}) > {args.growth:g} x "
+                                   f"max(1, default {default:.3g}, held bounds "
+                                   f"{', '.join(f'{b:.3g}' for b in bounds)})")
+            res["runs"][f"{key}@{sr}"] = run
     return res
 
 

@@ -49,10 +49,16 @@ the effect apart:
  "cases": [{"dsp": "dsp/voice.dsp", "name": "voice"},
            {"dsp": "dsp/effect.dsp", "name": "effect"}],
  "baselines": {"extremes": "tests/extremes-baseline.json",
+               "jumps": "tests/jumps-baseline.json",
                "reinit": "tests/reinit-baseline.json",
                "long": "tests/long-baseline.json"}
 }
 ```
+
+A case whose controls are counted in hundreds and whose compilation takes a
+minute (the FableSynth voice: 413 controls, faust-rs) gets
+`"options": {"jumps": {"alone": false}}`: `jumps` then renders all its
+controls jumping together, not each alone, which would take hours.
 
 Each case is rendered with its inputs at zero and every button and checkbox
 (a voice's `gate`) pressed for the first half of the render. Then:
@@ -60,11 +66,13 @@ Each case is rendered with its inputs at zero and every button and checkbox
 | Suite | What it catches | Cost (TX81Z voice + effect, C++ port) |
 |---|---|---|
 | `extremes` | a slider or entry at a bound, alone or with all the others, that makes the output non-finite or 100 times louder than the default (a division by a bound, a filter unstable at its highest frequency, a feedback reaching 1) | 220 renders, 2 s |
+| `jumps` | the same controls jumping between their bounds at the eighths of the render, all together and one at a time: a recursive filter, an interpolated delay or a smoother that is stable at every fixed setting and thrown off by the state another setting left (a non-finite output, or 100 times the level of the default and of the held bounds) | 110 renders, 28 s with faust-rs |
 | `reinit` | a state `instanceClear()` misses, a table filled at the first rate: a host that changes rate gets another sound than a fresh instance | 6 renders, 1 s |
 | `long` | in two minutes at 192 kHz, `-single` against `-double`: a non-finite sample, a growth, subnormal outputs (a CPU cost on hosts without flush-to-zero), a drift (a float phase or counter, a sliding sum, a rotation that loses its amplitude) | 4 renders, 3 s |
 
 On a first run, a port usually finds something. The TX81Z port, tried in
-December 2026, passed `extremes` and `reinit`, and its voice failed `long`:
+December 2026, passed `extremes` and `reinit` (and `jumps`, added later),
+and its voice failed `long`:
 with the gate held and the default controls it decays to 3e-33 and outputs
 727 534 subnormal samples in ten seconds of `-single`, with faust-rs and
 with libfaust alike. Each failure is either fixed, or accepted in the
@@ -99,8 +107,10 @@ build does not; and a C++ build at `-O2` on arm64 fuses multiply-adds,
 which none of the faustprobes does. A port whose product is C++ code
 checks its long renders with its own build too, or accepts the backend's
 drifts with that reason. faustlibraries, whose product is the C++ that
-`faust` generates, renders `extremes` and `reinit` with the C++ port and
-`long` with its AOT build.
+`faust` generates, renders `extremes` and `reinit` with the C++ port, and `jumps` and
+`long` with its AOT build (`jumps` compiles once per control with a
+faustprobe: its 13066 runs take 1949 s, against 795 s built, for the same
+verdicts).
 
 ## 4. The make targets
 
@@ -109,11 +119,13 @@ FAUSTCHECK ?= python3 -m faustcheck
 
 check-extremes:
 	$(FAUSTCHECK) extremes faustcheck.json --json test-results/extremes.json
+check-jumps:
+	$(FAUSTCHECK) jumps faustcheck.json --json test-results/jumps.json
 check-reinit:
 	$(FAUSTCHECK) reinit faustcheck.json --json test-results/reinit.json
 check-long:
 	$(FAUSTCHECK) long faustcheck.json --json test-results/long.json
-check-robust: check-extremes check-reinit check-long
+check-robust: check-extremes check-jumps check-reinit check-long
 ```
 
 `check-robust` belongs next to the port's fidelity target (`check`,
@@ -134,10 +146,9 @@ maintained.
 
 ## 6. Not yet in faustcheck
 
-The audit planned more suites than the three above; they are still
+The audit planned more suites than the four above; they are still
 faustlibraries scripts (`scripts/check_*.py`), built for its tests:
 
-- **jumps**: the sliders jumping between their bounds during the render;
 - **sample rate**: spectrum, level and decay that must not move from 44.1
   to 192 kHz, the noises made rate-independent first;
 - **reference with a chaos fallback**: section 1, written once.

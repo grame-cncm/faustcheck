@@ -125,7 +125,8 @@ def find(given=None, implementation=None):
     for cand in _candidates(given, implementation):
         if not cand:
             continue
-        path = os.path.expanduser(cand)
+        # absolute: the renders run from a temporary directory
+        path = os.path.abspath(os.path.expanduser(cand))
         if not os.path.isfile(path) or path in seen:
             continue
         seen.append(path)
@@ -214,11 +215,22 @@ def controls(spec, args):
     precision_arch.cpp (its `list`, the I of `min:I`): dicts with path, kind (button,
     checkbox, slider, nentry), init, min and max, read from `faust -json`, which
     costs no JIT compilation (faustprobe sorts them by path, with the same paths).
-    Their init, min and max have 6 significant digits: `values` gives them exactly."""
+    Their init, min and max have 6 significant digits: `values` gives them exactly.
+    Read once per file, compiler and process name (a program that faust-rs compiles
+    in minutes is read once for the two renders of `long`); `--timeout 0`, which
+    faust and faust-rs both take, lifts the compiler's 120 s limit, this call's
+    own being 10 minutes."""
     dsp, name = spec
+    path = os.path.abspath(dsp)
+    return [dict(c) for c in _controls(path, os.path.getmtime(path), name, args.faust,
+                                       tuple(project.get().include_options()))]
+
+
+@functools.lru_cache(maxsize=None)
+def _controls(path, mtime, name, faust, includes):
     with tempfile.TemporaryDirectory() as tmp:
-        r = subprocess.run([args.faust, "-json", "-pn", name, *project.get().include_options(),
-                            "-O", tmp, "-o", "x.cpp", os.path.abspath(dsp)],
+        r = subprocess.run([faust, "--timeout", "0", "-json", "-pn", name, *includes,
+                            "-O", tmp, "-o", "x.cpp", path],
                            capture_output=True, text=True, timeout=600, cwd=tmp)
         found = glob.glob(os.path.join(tmp, "*.json"))
         if r.returncode != 0 or not found:
@@ -240,7 +252,7 @@ def controls(spec, args):
                        "init": float(item["init"]) if ranged else 0.0,
                        "min": float(item["min"]) if ranged else 0.0,
                        "max": float(item["max"]) if ranged else 1.0}
-    return list(walk(ui))
+    return tuple(walk(ui))
 
 
 def values(probe, spec, ctrls, precision="single"):

@@ -123,9 +123,28 @@ class SuitesTest(unittest.TestCase):
                          ["min", "max", "min:0", "max:0", "min:1", "max:1"])
         self.assertEqual(suites.reinit_key(44100, 192000), "192000after44100")
 
+    def test_jumps_settings_and_schedule(self):
+        one = [(0, 0.0, 1.0, 0.5, "gain")]
+        self.assertEqual(suites.jumps_settings(one), [("jump", ("min", "max"), "all jumping")])
+        two = one + [(1, 20.0, 2000.0, 440.0, "freq")]
+        self.assertEqual([(k, h) for k, h, _ in suites.jumps_settings(two)],
+                         [("jump", ("min", "max")), ("jump:0", ("min:0", "max:0")),
+                          ("jump:1", ("min:1", "max:1"))])
+        ranged = [{"path": "/p/gain", "init": 0.5, "min": 0.0, "max": 1.0},
+                  {"path": "/p/freq", "init": 440.0, "min": 20.0, "max": 2000.0}]
+        at = suites.jump_schedule(ranged, 44100, only=1)
+        # the eighths of the run, default, max, min, max, min, max, min, default
+        self.assertEqual([(at[i + 1], at[i + 2]) for i in range(0, len(at), 3)],
+                         [("5512", "/p/freq=2000.0"), ("11025", "/p/freq=20.0"),
+                          ("16537", "/p/freq=2000.0"), ("22050", "/p/freq=20.0"),
+                          ("27562", "/p/freq=2000.0"), ("33075", "/p/freq=20.0"),
+                          ("38587", "/p/freq=440.0")])
+        self.assertEqual(len(suites.jump_schedule(ranged, 44100)), 7 * 2 * 3)
+        self.assertEqual([k for k, _, _ in suites.jumps_settings(two, alone=False)], ["jump"])
+
 
 class ExampleTest(unittest.TestCase):
-    """The three suites on examples/faustcheck.json, through `python -m faustcheck`."""
+    """The suites on examples/faustcheck.json, through `python -m faustcheck`."""
 
     @classmethod
     def setUpClass(cls):
@@ -138,6 +157,13 @@ class ExampleTest(unittest.TestCase):
     def run_suite(self, *argv):
         return subprocess.run([sys.executable, "-m", "faustcheck", *argv], cwd=REPO,
                               capture_output=True, text=True, timeout=600)
+
+    def test_relative_faustprobe(self):
+        # a path relative to the current directory, as a Makefile gives it: the
+        # renders run from a temporary directory
+        rel = os.path.relpath(self.probe, REPO)
+        r = self.run_suite("reinit", EXAMPLE, "--faustprobe", rel)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_list(self):
         r = self.run_suite("list", EXAMPLE)
@@ -153,6 +179,55 @@ class ExampleTest(unittest.TestCase):
                 results = {res["test"]: res for res in json.load(f)["results"]}
             self.assertIn("fail", results["comb_test"]["runs"]["max@44100"])
             self.assertNotIn("fail", results["filter_test"]["runs"]["max@44100"])
+
+    def test_jumps_finds_what_extremes_cannot(self):
+        # stable at every fixed setting (the sum of the slider's changes stays 0),
+        # thousands when the slider moves
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "slew.dsp"), "w") as f:
+                f.write('import("stdfaust.lib");\n'
+                        'g = hslider("g", 0.5, 0, 1, 0.01);\n'
+                        'slew_test = (g - g\') * (ba.time > 0) : abs : *(1000) : +~_;\n')
+            conf = os.path.join(tmp, "faustcheck.json")
+            with open(conf, "w") as f:
+                json.dump({"tests": "*.dsp"}, f)
+            r = self.run_suite("extremes", conf, "--faustprobe", self.probe)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            report = os.path.join(tmp, "r.json")
+            r = self.run_suite("jumps", conf, "--faustprobe", self.probe, "--json", report)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            with open(report) as f:
+                runs = json.load(f)["results"][0]["runs"]
+            self.assertEqual(sorted(runs), ["jump@192000", "jump@44100"])
+            self.assertIn("segment", runs["jump@44100"]["fail"])
+
+    def test_jumps_together_for_one_case(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = os.path.join(tmp, "faustcheck.json")
+            demo = os.path.join(REPO, "examples", "demo.dsp")
+            with open(conf, "w") as f:
+                json.dump({"includes": [os.path.join(REPO, "examples")], "cases": [
+                    {"dsp": demo, "process": "filter_test"},
+                    {"dsp": demo, "process": "filter_test", "name": "together",
+                     "options": {"jumps": {"alone": False}}}]}, f)
+            report = os.path.join(tmp, "r.json")
+            r = self.run_suite("jumps", conf, "--faustprobe", self.probe, "--json", report)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            with open(report) as f:
+                runs = {res["test"]: sorted(res["runs"]) for res in json.load(f)["results"]}
+            self.assertEqual(len(runs["filter_test"]), 8)
+            self.assertEqual(runs["together"], ["jump@192000", "jump@44100"])
+            with open(conf, "w") as f:
+                json.dump({"cases": [{"dsp": demo, "process": "filter_test",
+                                      "options": {"jumps": {"alonee": False}}}]}, f)
+            r = self.run_suite("jumps", conf, "--faustprobe", self.probe)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("unknown option(s) of jumps: alonee", r.stderr)
+
+    def test_jumps_on_the_example(self):
+        r = self.run_suite("jumps", EXAMPLE, "--faustprobe", self.probe)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("2 not judged", r.stdout)
 
     def test_reinit_and_long(self):
         r = self.run_suite("reinit", EXAMPLE, "--faustprobe", self.probe)

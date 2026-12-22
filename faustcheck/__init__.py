@@ -19,7 +19,7 @@ one module per concern:
   directory without libraries, reading its JSON, `.npy` and `--freqresp`;
 - `harness`: a test rendered by faustprobe (any of its three
   implementations) with the schedule of faustlibraries' harnesses;
-- `suites`: the generic checks, extremes, reinit and long;
+- `suites`: the generic checks, extremes, jumps, reinit and long;
 - `cases`, `__main__`: a project's case file and `python -m faustcheck`;
 - `metrics`: spectral peak, cents, RMS, alias ratio.
 
@@ -29,4 +29,4 @@ uses it: it must keep their verdicts (README.md, *Changing faustcheck*).
 
 from .project import configure, get  # noqa: F401
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

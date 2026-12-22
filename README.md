@@ -8,8 +8,9 @@ the suites one of the three implementations of `faustprobe`.
 It was born in faustlibraries (`scripts/faustcheck/`, December 2026), where
 a dozen scripts each rewrote the same build, baseline, runner and faustprobe
 code. It left it so that a port gets, from a case file and nothing else, the
-checks the libraries have: controls at their extremes, a second `init()`, and
-long renders in single and double precision.
+checks the libraries have: controls at their extremes, controls jumping
+between their bounds, a second `init()`, and long renders in single and
+double precision.
 
 ## Install
 
@@ -58,6 +59,7 @@ root (`faustcheck/cases.py` documents every key):
  "tests": "faust/*_tests.dsp",
  "cases": [{"dsp": "faust/main.dsp", "name": "main"}],
  "baselines": {"extremes": "tests/extremes-baseline.json",
+               "jumps": "tests/jumps-baseline.json",
                "reinit": "tests/reinit-baseline.json",
                "long": "tests/long-baseline.json"}
 }
@@ -68,6 +70,7 @@ then:
 ```bash
 python -m faustcheck list     faustcheck.json   # the cases
 python -m faustcheck extremes faustcheck.json   # controls at their bounds, all and one by one
+python -m faustcheck jumps    faustcheck.json   # controls jumping between their bounds, all and one by one
 python -m faustcheck reinit   faustcheck.json   # a second init() equals a fresh instance
 python -m faustcheck long     faustcheck.json   # 2 minutes at 192 kHz, single against double
 ```
@@ -77,7 +80,9 @@ entries no longer needed, and exits with 1 on a failure. `-k REGEX` selects
 cases; `--json FILE` writes every run; `--write-baseline` records the
 current deviations, keeping the reasons already written and marking the new
 ones `TODO`: a reason is written by hand, never left as `TODO`.
-`examples/faustcheck.json` is a small project, with an accepted deviation.
+A case may carry its own options of a suite (`"options": {"jumps":
+{"alone": false}}`), over the file's. `examples/faustcheck.json` is a small
+project, with an accepted deviation.
 `docs/porting-method.md` says what a port should check, and with what.
 
 ## What each suite judges
@@ -90,6 +95,17 @@ half of the render:
   maximum, then each alone at each bound, at 44.1 and 192 kHz: the output
   must stay finite, and its peak within 100 times the larger of 1 and the
   default render's peak;
+- **jumps**: the sliders and number entries jumping between their bounds at
+  the eighths of the render (default, max, min, max, min, max, min,
+  default), all together, then each alone, at 44.1 and 192 kHz: the output
+  must stay finite, and its peak within 100 times the largest of 1, the
+  default render's peak and the peaks of the renders held at the same
+  bounds (a recursive filter, an interpolated delay or a smoother stable at
+  every fixed setting, which the state left by one setting throws off at
+  the next). One faustprobe run per control and rate: for a program with
+  hundreds of controls that takes a minute to compile, `--together` (in the
+  case file, a case's `"options": {"jumps": {"alone": false}}`) keeps the
+  run where they all jump together;
 - **reinit**: 48 kHz after 48 kHz, 192 kHz after 44.1 kHz and 44.1 kHz
   after 192 kHz: the render after a second `init()` must equal a fresh
   instance's, sample for sample (a state `instanceClear()` misses, a table
@@ -101,7 +117,8 @@ half of the render:
   rounding, an undamped rotation losing its amplitude).
 
 A render that is not finite with the default controls is not judged by
-extremes and reinit: that is a precision check's business.
+extremes, jumps and reinit: that is a precision check's business; nor is a
+jump whose held bounds are not finite: extremes reports them.
 
 **The implementation matters in `-single`.** The LLVM backend (the C++ port)
 does not write the smoothers by their error as the C and C++ generators do
@@ -118,7 +135,7 @@ drifts in its baseline with that reason.
 |---|---|
 | `project` | the project checked: root, `-I` directories, test files, sources that invalidate a build, architecture, faustprobe implementation; `configure()` once |
 | `cases`, `__main__` | the case file and `python -m faustcheck` |
-| `suites` | the generic checks: `extremes`, `reinit`, `long` (`long_rows`, `long_analyse`) |
+| `suites` | the generic checks: `extremes`, `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`) |
 | `harness` | a test rendered by faustprobe with the schedule of faustlibraries' harnesses; finding and checking faustprobe; the controls in the order of the user interface (`faust -json`), their exact values (faustprobe) |
 | `baseline` | the two baseline formats, `{"comment", "accepted": {case: {key: reason}}}` and `{case: {"kinds", "reason"}}`, and their rule |
 | `runner` | the options, thread pool, verdict loop, `--json` report and exit status of a script that checks every test |

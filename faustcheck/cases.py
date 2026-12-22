@@ -9,7 +9,8 @@ A JSON file, its paths relative to its own directory (the project's root):
      "tests": "faust/*_tests.dsp",
      "cases": [
       {"dsp": "faust/voice.dsp"},
-      {"dsp": "faust/fx.dsp", "process": "chorus", "name": "chorus"}
+      {"dsp": "faust/fx.dsp", "process": "chorus", "name": "chorus",
+       "options": {"jumps": {"alone": false}}}
      ],
      "baselines": {"extremes": "tests/extremes-baseline.json"},
      "options": {"long": {"seconds": 60, "rate": 96000}}
@@ -22,7 +23,9 @@ A JSON file, its paths relative to its own directory (the project's root):
   faustlibraries' tests/*.dsp;
 - `cases`: programs given one by one: `dsp`, `process` (the definition given
   to -pn, default `process`), `name` (what reports and baselines call it,
-  default: the process name, or the file's stem for `process`);
+  default: the process name, or the file's stem for `process`), `options`
+  (this case's own options of a suite, over the file's `options`: with the
+  option's name as `python -m faustcheck SUITE --help` gives its dest);
 - `baselines`: the baseline file of each suite (default:
   `SUITE-baseline.json` at the root);
 - `options`: the defaults of a suite's options (`--seconds`...), which its
@@ -40,9 +43,10 @@ from . import project, specs
 class Case(tuple):
     """(dsp, process): the spec faustcheck's modules take, with a NAME for the reports."""
 
-    def __new__(cls, dsp, process, name):
+    def __new__(cls, dsp, process, name, options=None):
         case = super().__new__(cls, (dsp, process))
         case.name = name
+        case.options = options or {}
         return case
 
 
@@ -68,7 +72,10 @@ def load(path):
         dsp = at(c["dsp"])
         process = c.get("process", "process")
         default = os.path.splitext(os.path.basename(dsp))[0] if process == "process" else process
-        cases.append(Case(dsp, process, c.get("name", default)))
+        unknown = set(c) - {"dsp", "process", "name", "options"}
+        if unknown:
+            raise ValueError(f"{path}: case {c['dsp']}: unknown key(s) {', '.join(sorted(unknown))}")
+        cases.append(Case(dsp, process, c.get("name", default), c.get("options")))
     names = [c.name for c in cases]
     twice = sorted({n for n in names if names.count(n) > 1})
     if twice:
