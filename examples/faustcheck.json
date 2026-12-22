@@ -3,6 +3,7 @@
  "faustprobe": "any",
  "tests": "*.dsp",
  "baselines": {
-  "extremes": "extremes-baseline.json"
+  "extremes": "extremes-baseline.json",
+  "sr": "sr-baseline.json"
  }
 }

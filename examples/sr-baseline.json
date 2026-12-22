@@ -1,0 +1,8 @@
+{
+ "comment": "Accepted deviations of `python -m faustcheck sr`, each with its reason.",
+ "accepted": {
+  "comb_test": {
+   "spectrum": "a delay of 63 samples: its teeth are 700 Hz apart at 44.1 kHz, 3 kHz at 192 kHz, by design"
+  }
+ }
+}

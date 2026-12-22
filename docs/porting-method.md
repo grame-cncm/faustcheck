@@ -51,7 +51,8 @@ the effect apart:
  "baselines": {"extremes": "tests/extremes-baseline.json",
                "jumps": "tests/jumps-baseline.json",
                "reinit": "tests/reinit-baseline.json",
-               "long": "tests/long-baseline.json"}
+               "long": "tests/long-baseline.json",
+               "sr": "tests/sr-baseline.json"}
 }
 ```
 
@@ -60,8 +61,9 @@ minute (the FableSynth voice: 413 controls, faust-rs) gets
 `"options": {"jumps": {"alone": false}}`: `jumps` then renders all its
 controls jumping together, not each alone, which would take hours.
 
-Each case is rendered with its inputs at zero and every button and checkbox
-(a voice's `gate`) pressed for the first half of the render. Then:
+Each case is rendered with its inputs at zero (`sr` feeds them a multisine)
+and every button and checkbox (a voice's `gate`) pressed for the first half
+of the render. Then:
 
 | Suite | What it catches | Cost (TX81Z voice + effect, C++ port) |
 |---|---|---|
@@ -69,10 +71,13 @@ Each case is rendered with its inputs at zero and every button and checkbox
 | `jumps` | the same controls jumping between their bounds at the eighths of the render, all together and one at a time: a recursive filter, an interpolated delay or a smoother that is stable at every fixed setting and thrown off by the state another setting left (a non-finite output, or 100 times the level of the default and of the held bounds) | 110 renders, 28 s with faust-rs |
 | `reinit` | a state `instanceClear()` misses, a table filled at the first rate: a host that changes rate gets another sound than a fresh instance | 6 renders, 1 s |
 | `long` | in two minutes at 192 kHz, `-single` against `-double`: a non-finite sample, a growth, subnormal outputs (a CPU cost on hosts without flush-to-zero), a drift (a float phase or counter, a sliding sum, a rotation that loses its amplitude) | 4 renders, 3 s |
+| `sr` | two seconds at 44.1, 96 and 192 kHz in `-double`, the noises and the inputs made the same signal at every rate: a pole, a delay or a coefficient written in samples, which moves a resonance, a cutoff or a decay with the rate (the octave bands from 125 Hz to 4 kHz moving by 1 dB against each other, their level, the envelope's times) | 6 renders, 2 s |
 
 On a first run, a port usually finds something. The TX81Z port, tried in
 December 2026, passed `extremes` and `reinit` (and `jumps`, added later),
-and its voice failed `long`:
+and its voice failed `long`; `sr`, added later still, found the DC blocker
+of its effect at 28 Hz at 44.1 kHz and 122 Hz at 192 kHz (a pole of 0.996,
+as in the original):
 with the gate held and the default controls it decays to 3e-33 and outputs
 727 534 subnormal samples in ten seconds of `-single`, with faust-rs and
 with libfaust alike. Each failure is either fixed, or accepted in the
@@ -107,10 +112,11 @@ build does not; and a C++ build at `-O2` on arm64 fuses multiply-adds,
 which none of the faustprobes does. A port whose product is C++ code
 checks its long renders with its own build too, or accepts the backend's
 drifts with that reason. faustlibraries, whose product is the C++ that
-`faust` generates, renders `extremes` and `reinit` with the C++ port, and `jumps` and
-`long` with its AOT build (`jumps` compiles once per control with a
+`faust` generates, renders `extremes` and `reinit` with the C++ port, and `jumps`,
+`long` and `sr` with its AOT build (`jumps` compiles once per control with a
 faustprobe: its 13066 runs take 1949 s, against 795 s built, for the same
-verdicts).
+verdicts; `sr` takes 368 s with the port, 145 s with its builds made and
+1125 s when they are all made anew, for the same verdicts).
 
 ## 4. The make targets
 
@@ -125,7 +131,9 @@ check-reinit:
 	$(FAUSTCHECK) reinit faustcheck.json --json test-results/reinit.json
 check-long:
 	$(FAUSTCHECK) long faustcheck.json --json test-results/long.json
-check-robust: check-extremes check-jumps check-reinit check-long
+check-sr:
+	$(FAUSTCHECK) sr faustcheck.json --json test-results/sr.json
+check-robust: check-extremes check-jumps check-reinit check-long check-sr
 ```
 
 `check-robust` belongs next to the port's fidelity target (`check`,
@@ -146,12 +154,10 @@ maintained.
 
 ## 6. Not yet in faustcheck
 
-The audit planned more suites than the four above; they are still
-faustlibraries scripts (`scripts/check_*.py`), built for its tests:
+The audit planned one more suite than those above; it is still a
+faustlibraries script (`scripts/check_*.py`), built for its tests:
 
-- **sample rate**: spectrum, level and decay that must not move from 44.1
-  to 192 kHz, the noises made rate-independent first;
 - **reference with a chaos fallback**: section 1, written once.
 
-A port that needs one now writes it with faustcheck's modules; when two
+A port that needs it now writes it with faustcheck's modules; when two
 ports have written it, it moves here.

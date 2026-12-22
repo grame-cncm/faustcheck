@@ -13,6 +13,8 @@ import tempfile
 import types
 import unittest
 
+import numpy as np
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO)
@@ -143,6 +145,45 @@ class SuitesTest(unittest.TestCase):
         self.assertEqual([k for k, _, _ in suites.jumps_settings(two, alone=False)], ["jump"])
 
 
+class SrTest(unittest.TestCase):
+    def test_noise_lib(self):
+        text = "header\n" + suites.NOISE_ENV + "middle\n" + suites.MULTINOISE + "end\n"
+        out = suites.noise_lib(text)
+        self.assertIn("    noise = _sr_noise(0);\n", out)
+        self.assertIn("multinoise(N) = par(i, N, _sr_noise(i + 1));", out)
+        self.assertIn(f"_sr_noise({suites.NOISE_CHANNELS - 1}) = ", out)
+        with self.assertRaises(ValueError):
+            suites.noise_lib("noise = random / RANDMAX;\n")
+
+    @staticmethod
+    def desc(make):
+        return {sr: suites.sr_describe(make(sr, np.arange(2 * sr) / sr)[:, None], sr)
+                for sr in suites.SR_RATES}
+
+    def test_same_signal_at_every_rate(self):
+        burst = lambda sr, t: np.sin(2 * np.pi * 440 * t) * np.exp(-t / 0.2)
+        self.assertEqual(suites.sr_compare(self.desc(burst)), {})
+
+    def test_white_noise_follows_its_law(self):
+        # a fixed variance per sample: the power of the bands falls by 10 log10(SR / 44100)
+        noise = lambda sr, t: np.random.default_rng(1).uniform(-1, 1, len(t))
+        self.assertEqual(suites.sr_compare(self.desc(noise)), {})
+
+    def test_decay_in_samples(self):
+        burst = lambda sr, t: np.sin(2 * np.pi * 440 * t) * np.exp(-np.arange(len(t)) / 8820)
+        found = suites.sr_compare(self.desc(burst))
+        self.assertIn("0.4", found["decay"])
+
+    def test_comb_in_samples(self):
+        # noise through a comb of 63 samples: teeth 700 Hz apart at 44.1 kHz, 3 kHz at 192 kHz
+        def comb(sr, t):
+            x = np.random.default_rng(1).uniform(-1, 1, len(t) // 63 * 63).reshape(-1, 63)
+            for k in range(1, len(x)):
+                x[k] += 0.9 * x[k - 1]
+            return np.concatenate([x.ravel(), np.zeros(len(t) - x.size)])
+        self.assertIn("spectrum", suites.sr_compare(self.desc(comb)))
+
+
 class ExampleTest(unittest.TestCase):
     """The suites on examples/faustcheck.json, through `python -m faustcheck`."""
 
@@ -228,6 +269,32 @@ class ExampleTest(unittest.TestCase):
         r = self.run_suite("jumps", EXAMPLE, "--faustprobe", self.probe)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("2 not judged", r.stdout)
+
+    def test_sr_on_the_example(self):
+        # the comb's delay of 63 samples moves with the rate: accepted by sr-baseline.json
+        r = self.run_suite("sr", EXAMPLE, "--faustprobe", self.probe)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self.run_suite("sr", EXAMPLE, "--faustprobe", self.probe,
+                               "--baseline", os.path.join(tmp, "none.json"))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("comb_test (demo.dsp) spectrum", r.stdout)
+            self.assertNotIn("filter_test", r.stdout)
+
+    def test_sr_finds_a_pole_in_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "rate.dsp"), "w") as f:
+                f.write('import("stdfaust.lib");\n'
+                        'g = button("gate");\n'
+                        'seconds_test = os.osc(1000) * (g : si.smooth(ba.tau2pole(0.05)));\n'
+                        'samples_test = os.osc(1000) * (g : si.smooth(0.9999));\n')
+            conf = os.path.join(tmp, "faustcheck.json")
+            with open(conf, "w") as f:
+                json.dump({"tests": "*.dsp"}, f)
+            r = self.run_suite("sr", conf, "--faustprobe", self.probe)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("samples_test (rate.dsp) decay", r.stdout)
+            self.assertNotIn("seconds_test", r.stdout.split("\n\n")[0])
 
     def test_reinit_and_long(self):
         r = self.run_suite("reinit", EXAMPLE, "--faustprobe", self.probe)

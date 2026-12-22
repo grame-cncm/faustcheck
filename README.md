@@ -9,8 +9,8 @@ It was born in faustlibraries (`scripts/faustcheck/`, December 2026), where
 a dozen scripts each rewrote the same build, baseline, runner and faustprobe
 code. It left it so that a port gets, from a case file and nothing else, the
 checks the libraries have: controls at their extremes, controls jumping
-between their bounds, a second `init()`, and long renders in single and
-double precision.
+between their bounds, a second `init()`, long renders in single and double
+precision, and the same sound at every sample rate.
 
 ## Install
 
@@ -61,7 +61,8 @@ root (`faustcheck/cases.py` documents every key):
  "baselines": {"extremes": "tests/extremes-baseline.json",
                "jumps": "tests/jumps-baseline.json",
                "reinit": "tests/reinit-baseline.json",
-               "long": "tests/long-baseline.json"}
+               "long": "tests/long-baseline.json",
+               "sr": "tests/sr-baseline.json"}
 }
 ```
 
@@ -73,6 +74,7 @@ python -m faustcheck extremes faustcheck.json   # controls at their bounds, all 
 python -m faustcheck jumps    faustcheck.json   # controls jumping between their bounds, all and one by one
 python -m faustcheck reinit   faustcheck.json   # a second init() equals a fresh instance
 python -m faustcheck long     faustcheck.json   # 2 minutes at 192 kHz, single against double
+python -m faustcheck sr       faustcheck.json   # the same sound at 44.1, 96 and 192 kHz
 ```
 
 Each prints what fails and what its baseline accepts, lists the baseline
@@ -88,8 +90,8 @@ project, with an accepted deviation.
 ## What each suite judges
 
 `faustcheck/suites.py` gives the details; in short, for each case, rendered
-with the inputs at zero, every button and checkbox pressed for the first
-half of the render:
+with the inputs at zero (sr excepted), every button and checkbox pressed for
+the first half of the render:
 
 - **extremes**: every slider and number entry at its minimum, then at its
   maximum, then each alone at each bound, at 44.1 and 192 kHz: the output
@@ -114,11 +116,32 @@ half of the render:
   non-finite sample, a peak growing beyond 100 times that of the first two
   seconds, subnormal outputs, or a single/double RMS gap that grows beyond
   1% (a float counter stopping at 2^24, a sliding sum accumulating its
-  rounding, an undamped rotation losing its amplitude).
+  rounding, an undamped rotation losing its amplitude);
+- **sr**: two seconds at 44.1, 96 and 192 kHz in `-double`: a duration or a
+  frequency must not move with the rate. `no.noise` and `no.multinoise` are
+  replaced by sums of 120 sines a semitone apart, the same signal at every
+  rate at the level of the noise (white noise is another sequence at each
+  rate, and its spectrum moves by 2 to 3 dB by chance alone), and the
+  inputs get another such sum. For each output, against the 44.1 kHz
+  render: the octave bands from 125 Hz to 4 kHz, one of which must not move
+  by more than 1 dB against the others; their level, unchanged or falling
+  as white noise of a fixed variance per sample or as impulses of one
+  sample do, within 1 dB; and the times at which the envelope reaches
+  -20 dB and stays below -20 and -40 dB, within 10 % (40 ms at least). A
+  pole, a delay or a coefficient written in samples fails: faustlibraries
+  found seven physical models up to 196 cents sharp at 192 kHz, and the
+  TX81Z port the 28 Hz DC blocker of its original, at 122 Hz there. A port
+  faithful to such an original accepts the deviation in its baseline, with
+  that reason. `--noise keep` keeps the library's noises, `--input zero`
+  the inputs at zero; the multisine is written into a copy of the
+  `noises.lib` of the last `-I` directory that has one (else of
+  `faust -dspdir`), given to faustprobe as the last `-I`, and checked on
+  `no.noise` before the renders.
 
 A render that is not finite with the default controls is not judged by
 extremes, jumps and reinit: that is a precision check's business; nor is a
-jump whose held bounds are not finite: extremes reports them.
+jump whose held bounds are not finite: extremes reports them; nor by sr a
+render that is silent or not finite at one rate.
 
 **The implementation matters in `-single`.** The LLVM backend (the C++ port)
 does not write the smoothers by their error as the C and C++ generators do
@@ -135,7 +158,7 @@ drifts in its baseline with that reason.
 |---|---|
 | `project` | the project checked: root, `-I` directories, test files, sources that invalidate a build, architecture, faustprobe implementation; `configure()` once |
 | `cases`, `__main__` | the case file and `python -m faustcheck` |
-| `suites` | the generic checks: `extremes`, `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`) |
+| `suites` | the generic checks: `extremes`, `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`), `sr` (`sr_describe`, `sr_compare`, the multisine `noise_lib`, `noise_input`) |
 | `harness` | a test rendered by faustprobe with the schedule of faustlibraries' harnesses; finding and checking faustprobe; the controls in the order of the user interface (`faust -json`), their exact values (faustprobe) |
 | `baseline` | the two baseline formats, `{"comment", "accepted": {case: {key: reason}}}` and `{case: {"kinds", "reason"}}`, and their rule |
 | `runner` | the options, thread pool, verdict loop, `--json` report and exit status of a script that checks every test |

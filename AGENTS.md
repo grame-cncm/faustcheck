@@ -20,6 +20,7 @@ python -m faustcheck extremes examples/faustcheck.json [--faustprobe PATH]
 python -m faustcheck jumps    examples/faustcheck.json
 python -m faustcheck reinit   examples/faustcheck.json
 python -m faustcheck long     examples/faustcheck.json --seconds 12
+python -m faustcheck sr       examples/faustcheck.json
 python3 -m pip install -e .                # how the projects install it (Xcode's Python 3.9: --user --no-build-isolation)
 ```
 

@@ -32,6 +32,13 @@ faustcheck` runs them over the cases of a project (faustcheck.cases).
   sample, a growth, subnormal outputs, or a single/double RMS gap that grows
   (drift). ARGS: probe, rate, seconds, warmup, growth, drift, early, floor,
   timeout, faust.
+- `sr`: seconds in -double at each rate, no.noise and no.multinoise replaced
+  by multisines (the same signal at every rate: noise_lib, given as the last
+  -I), the inputs another multisine (noise_input) or zero; for each output,
+  the shape and level of the octave bands of SR_BANDS and the times of the
+  envelope must not move with the rate (sr_compare). faustlibraries'
+  check_sr.py judges its AOT renders with sr_judge. ARGS: probe, rates,
+  seconds, faust, noise_dir, input.
 
 All use the schedule of faustcheck.harness (inputs at zero, buttons and
 checkboxes pressed until half the run). A render that is not finite with the
@@ -39,9 +46,12 @@ default controls is not judged by `extremes` and `reinit`: it is the business
 of a precision check.
 """
 
+import math
 import os
 import subprocess
 import tempfile
+
+import numpy as np
 
 from . import harness, project
 
@@ -368,3 +378,290 @@ def long(spec, args, render=long_rows):
     if err:
         return spec[1], err
     return spec[1], long_analyse(rows, double_rows, args)
+
+
+# ---------------------------------------------------------------------------
+# sr
+
+SR_RATES = (44100, 96000, 192000)
+SR_SECONDS = 2.0
+SR_BANDS = (125, 250, 500, 1000, 2000, 4000)  # octave centres (Hz), edges at c/sqrt(2) and c*sqrt(2)
+SR_SHAPE_FLOOR_DB = -30.0
+SR_SHAPE_DB = 1.0
+SR_LEVEL_DB = 1.0
+SR_FRAME = 0.02
+SR_CHANNEL_FLOOR_DB = -40.0
+SR_OUT_OF_BAND_DB = -20.0  # an output whose bands hold less of its power is not judged
+SR_SILENT = 1e-7
+
+# the multisine that replaces no.noise and no.multinoise: NOISE_TONES sines a semitone
+# apart from 20 Hz (19.3 kHz, under Nyquist at 44.1 kHz), NOISE_CHANNELS patterns
+NOISE_TONES = 120
+NOISE_CHANNELS = 33  # the patterns _sr_noise(0) .. _sr_noise(32): noise, then multinoise(N <= 32)
+NOISE_SEED = 20261029
+NOISE_ENV = """    noise = random / RANDMAX
+    with {
+        random = +(seed) ~ *(1103515245); // "linear congruential"
+    };    
+"""
+MULTINOISE = "    multinoise(N) = multirandom(N) : par(i, N, /(RANDMAX)) : par(i, N, float);\n"
+
+
+def noise_tones():
+    """(frequencies, amplitudes, [phases of each pattern]) of the multisine: a white
+    density, the RMS level of no.noise (1/sqrt(3)), each pattern its own phases;
+    NOISE_CHANNELS patterns for the noises, one more for the inputs (noise_input)."""
+    f = 20.0 * 2 ** (np.arange(NOISE_TONES) / 12)
+    a = np.sqrt(f) * math.sqrt(2 / (3 * f.sum()))   # sum of a^2/2 = 1/3
+    rng = np.random.default_rng(NOISE_SEED)
+    return f, a, [rng.uniform(0, 2 * np.pi, NOISE_TONES) for _ in range(NOISE_CHANNELS + 1)]
+
+
+def noise_code():
+    """Faust definitions of _sr_noise(k), the multisine of pattern k."""
+    f, a, phases = noise_tones()
+    lines = ["// faustcheck sr: a noise that is the same signal at every rate",
+             "_sr_t = ba.time / ma.SR;"]
+    for k, ph in enumerate(phases[:NOISE_CHANNELS]):
+        terms = " + ".join(f"{ai:.9g}*sin({2 * np.pi * fi:.12g}*_sr_t + {pi:.9g})"
+                           for fi, ai, pi in zip(f, a, ph))
+        lines.append(f"_sr_noise({k}) = {terms};")
+    return "\n".join(lines) + "\n"
+
+
+def noise_lib(text):
+    """noises.lib's TEXT with noise and multinoise replaced by the multisines; raises
+    ValueError when it no longer defines them as NOISE_ENV and MULTINOISE expect."""
+    for old in (NOISE_ENV, MULTINOISE):
+        if text.count(old) != 1:
+            raise ValueError("noises.lib no longer defines noise or multinoise as faustcheck's sr suite "
+                             "expects (faustcheck.suites.NOISE_ENV, MULTINOISE)")
+    text = text.replace(NOISE_ENV, "    noise = _sr_noise(0);\n")
+    text = text.replace(MULTINOISE, "    multinoise(N) = par(i, N, _sr_noise(i + 1));\n")
+    return text + "\n" + noise_code()
+
+
+def noise_dir(source, directory):
+    """Write into DIRECTORY the noises.lib of SOURCE (a path) with the multisines, and
+    return DIRECTORY: given as the last -I, faustprobe reads it before the others."""
+    with open(source) as f:
+        text = noise_lib(f.read())
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, "noises.lib"), "w") as f:
+        f.write(text)
+    return directory
+
+
+def noise_source(faust):
+    """The noises.lib a program of the project imports: that of the last -I directory that
+    has one (faustprobe reads the last first), else that of `FAUST -dspdir`."""
+    for d in reversed(project.get().includes):
+        if os.path.isfile(os.path.join(d, "noises.lib")):
+            return os.path.join(d, "noises.lib")
+    r = subprocess.run([faust, "-dspdir"], capture_output=True, text=True, timeout=60)
+    path = os.path.join(r.stdout.strip(), "noises.lib")
+    if r.returncode != 0 or not os.path.isfile(path):
+        raise RuntimeError(f"no noises.lib in the -I directories nor in `{faust} -dspdir`")
+    return path
+
+
+def noise_check(probe, directory):
+    """None when faustprobe, given DIRECTORY as the last -I, renders no.noise as the
+    multisine of pattern 0; else why not."""
+    sr, frames = 48000, 64
+    f, a, phases = noise_tones()
+    n = np.arange(frames)[:, None] / sr
+    want = (a * np.sin(2 * np.pi * f * n + phases[0])).sum(axis=1)
+    with tempfile.TemporaryDirectory() as tmp:
+        dsp, out = os.path.join(tmp, "noise.dsp"), os.path.join(tmp, "noise.npy")
+        with open(dsp, "w") as fd:
+            fd.write('import("stdfaust.lib");\nprocess = no.noise;\n')
+        r = harness.run(probe, (dsp, "process"), [
+            "-I", directory, "--in", "zero", "-n", str(frames), "--sr", str(sr), "--quiet", "--out", out],
+            "double", timeout=600)
+        if r.returncode != 0 or not os.path.exists(out):
+            return harness.error_of(r)
+        got = np.load(out)[:, 0]
+    gap = float(np.abs(got - want).max())
+    return None if gap < 1e-6 else f"no.noise is not the multisine ({gap:.3g} apart)"
+
+
+def noise_input(rate, frames, path):
+    """Write to PATH (raw float64, faustprobe's .f64) FRAMES of the input pattern of the
+    multisine at RATE: the same signal at every rate, at the level of no.noise."""
+    f, a, phases = noise_tones()
+    t = np.arange(frames) / rate
+    y = np.zeros(frames)
+    for fi, ai, pi in zip(f, a, phases[NOISE_CHANNELS]):
+        y += ai * np.sin(2 * np.pi * fi * t + pi)
+    y.astype("<f8").tofile(path)
+
+
+def _sum_db(levels, axis=None):
+    """10 log10 of the sum of the powers given in dB, without overflow (an output of ma.MAX)."""
+    top = np.max(levels, axis=axis, keepdims=True)
+    return np.squeeze(top + 10 * np.log10(np.sum(10 ** ((levels - top) / 10), axis=axis, keepdims=True)))
+
+
+def sr_bands(y, sr):
+    """Power (dB) of Y in each octave band of SR_BANDS, and its total power (dB), from a
+    periodogram without window: a window would hide the start of the render, where an
+    impulse response lies, and the leakage of the rectangular one is the same function of
+    time at every rate. (None, None) for a constant."""
+    peak = float(np.abs(y).max()) or 1.0
+    x = y / peak  # ma.MAX_test outputs 1.8e308: its mean would overflow
+    x = x - x.mean()
+    p = np.abs(np.fft.rfft(x)) ** 2 / len(y) ** 2
+    hz = np.fft.rfftfreq(len(y), 1 / sr)
+    out = []
+    for c in SR_BANDS:
+        sel = (hz >= c / math.sqrt(2)) & (hz < c * math.sqrt(2))
+        out.append(10 * math.log10(p[sel].sum() + 1e-300))
+    power = np.mean(x ** 2)
+    if power < 1e-20:
+        return None, None  # constant: nothing in the bands (ma.SR_test)
+    gain = 20 * math.log10(peak)
+    return np.array(out) + gain, 10 * math.log10(power) + gain
+
+
+def sr_envelope(y, sr):
+    """(onset, last time above -20 dB, last time above -40 dB) of the envelope of Y (RMS
+    in SR_FRAME), in seconds; a 'last time' is None when the envelope ends above it."""
+    n = max(1, int(round(SR_FRAME * sr)))
+    frames = len(y) // n
+    peak = np.abs(y).max()
+    env = 10 * np.log10(np.mean((y[:frames * n] / peak).reshape(frames, n) ** 2, axis=1) + 1e-300)
+    env -= env.max()
+    onset = float(np.argmax(env > -20) * SR_FRAME)
+    last = []
+    for th in (-20, -40):
+        above = np.flatnonzero(env > th)
+        last.append(None if above[-1] >= frames - 1 else float((above[-1] + 1) * SR_FRAME))
+    return onset, last[0], last[1]
+
+
+def sr_describe(out, sr):
+    """Per output of OUT (frames x outputs): its band levels and envelope times, or None
+    for an output too quiet to judge (SR_CHANNEL_FLOOR_DB under the loudest) or lying
+    outside the bands (SR_OUT_OF_BAND_DB)."""
+    scale = np.maximum(np.abs(out).max(axis=0), 1e-300)
+    rms = scale * np.sqrt(np.mean((out / scale) ** 2, axis=0))
+    loud = rms.max()
+    res = []
+    for ch in range(out.shape[1]):
+        if rms[ch] < SR_SILENT or 20 * math.log10(rms[ch] / loud) < SR_CHANNEL_FLOOR_DB:
+            res.append(None)
+            continue
+        y = out[:, ch]
+        bands, total = sr_bands(y, sr)
+        if bands is None or _sum_db(bands) < total + SR_OUT_OF_BAND_DB:
+            res.append(None)  # the output lies above or below the bands: tosc(12000), a DC
+            continue
+        res.append({"bands": bands.round(3).tolist(), "times": sr_envelope(y, sr)})
+    return res
+
+
+def sr_compare(desc):
+    """The deviations of one program, {key: message}: DESC maps each rate to sr_describe,
+    the first rate the reference. `spectrum`: an octave band moves by more than
+    SR_SHAPE_DB against the sum of the bands; `level`: the power of the bands follows
+    none of three laws within SR_LEVEL_DB, unchanged, -10 log10(SR / SR0) (white noise of
+    fixed variance per sample) or -20 log10(SR / SR0) (impulses of one sample); `onset`,
+    `decay`: the envelope reaches -20 dB, or stays below -20 and -40 dB, at times more
+    than max(2 SR_FRAME, 10 %) apart."""
+    found = {}
+    rates = list(desc)
+    for ch in range(len(desc[rates[0]])):
+        per = [desc[r][ch] for r in rates]
+        if any(d is None for d in per):
+            continue
+        tag = f" (output {ch})" if len(desc[rates[0]]) > 1 else ""
+        b = np.array([d["bands"] for d in per])               # rates x bands
+        total = _sum_db(b, axis=1)
+        shape = b - total[:, None]
+        judged = np.all(shape > SR_SHAPE_FLOOR_DB, axis=0)  # against the sum of the bands
+        if judged.any():
+            spread = shape[:, judged].max(axis=0) - shape[:, judged].min(axis=0)
+            k = int(np.argmax(spread))
+            if spread[k] > SR_SHAPE_DB and "spectrum" not in found:
+                band = [c for c, j in zip(SR_BANDS, judged) if j][k]
+                vals = shape[:, judged][:, k]
+                found["spectrum"] = (f"the {band} Hz octave moves by {spread[k]:.2f} dB against the others"
+                                     f"{tag}: " + " ".join(f"{v:+.2f}" for v in vals) + " dB at "
+                                     + ", ".join(f"{r / 1000:g}" for r in rates) + " kHz")
+            delta = total - total[0]
+            law = -10 * np.log10(np.array(rates) / rates[0])
+            if (min(np.abs(delta - m * law).max() for m in (0, 1, 2)) > SR_LEVEL_DB
+                    and "level" not in found):
+                found["level"] = (f"the level from 88 Hz to 5.7 kHz moves by "
+                                  + " ".join(f"{d:+.2f}" for d in delta) + f" dB{tag}, neither unchanged nor "
+                                  + " ".join(f"{d:+.2f}" for d in law) + " (white noise) nor "
+                                  + " ".join(f"{2 * d:+.2f}" for d in law) + " (impulses)")
+        times = [d["times"] for d in per]
+        for i, (key, what) in enumerate((("onset", "reaches -20 dB"), ("decay", "stays below -20 dB"),
+                                         ("decay", "stays below -40 dB"))):
+            vals = [t[i] for t in times]
+            if any(v is None for v in vals) or key in found:
+                continue
+            tol = max(2 * SR_FRAME, 0.1 * max(vals))
+            if max(vals) - min(vals) > tol:
+                found[key] = (f"the envelope {what} at " + ", ".join(f"{v:.2f}" for v in vals)
+                              + f" s{tag} at " + ", ".join(f"{r / 1000:g}" for r in rates) + " kHz")
+    return found
+
+
+def sr_judge(res, render, rates, failure="skip"):
+    """Fill RES with the descriptions and deviations of the renders RENDER(rate) gives
+    (frames x outputs), or with "skip": a render that is not finite or silent, and one
+    that fails, unless FAILURE is "error" (RES["error"] then)."""
+    desc = {}
+    for rate in rates:
+        try:
+            out = render(rate)
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
+            res[failure] = str(e)
+            return res
+        if out.shape[1] == 0 or not np.isfinite(out).all():
+            res["skip"] = f"no output or not finite at {rate} Hz"
+            return res
+        if np.abs(out).max() < SR_SILENT:
+            res["skip"] = f"silent at {rate} Hz"
+            return res
+        desc[rate] = sr_describe(out, rate)
+    res["found"] = sr_compare(desc)
+    res["desc"] = desc
+    return res
+
+
+def sr(spec, args):
+    """SPEC rendered in -double at each rate of ARGS.rates for ARGS.seconds, compared by
+    sr_compare. no.noise and no.multinoise are the multisines when ARGS.noise_dir is given
+    (noise_dir); the inputs are the input pattern of the multisine when ARGS.input is
+    "noise" (noise_input), else zero. {"test", "file", "found": {key: message}, "desc"},
+    or with "skip" (not finite, silent) or "error" (not listed, not rendered)."""
+    dsp, name = spec
+    res = {"test": name, "file": project.get().rel(dsp)}
+    extra = ["-I", args.noise_dir] if getattr(args, "noise_dir", None) else []
+    try:
+        ctrls = harness.controls(spec, args)
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        res["error"] = str(e)
+        return res
+
+    def render(rate):
+        frames = int(round(rate * args.seconds))
+        with tempfile.TemporaryDirectory() as tmp:
+            out, source = os.path.join(tmp, "out.npy"), "zero"
+            if getattr(args, "input", "zero") == "noise":
+                source = os.path.join(tmp, "in.f64")
+                noise_input(rate, frames, source)
+                source = "file:" + source
+            r = harness.run(args.probe, spec, [
+                *extra, "--in", source, "--block", "512", "-n", str(frames), "--sr", str(rate), "--quiet",
+                "--non-finite", "report", *harness.switches(ctrls, frames), "--out", out], "double")
+            if r.returncode != 0 or not os.path.exists(out):
+                raise RuntimeError(f"{harness.error_of(r)} at {rate} Hz")
+            data = np.load(out)
+        return data.reshape(frames, -1)
+
+    return sr_judge(res, render, args.rates, failure="error")

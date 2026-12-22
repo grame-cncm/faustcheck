@@ -4,6 +4,7 @@
     python -m faustcheck jumps    faustcheck.json
     python -m faustcheck reinit   faustcheck.json
     python -m faustcheck long     faustcheck.json [--seconds 120 --rate 192000]
+    python -m faustcheck sr       faustcheck.json [--rates 44100,96000,192000] [--noise keep]
     python -m faustcheck list     faustcheck.json
 
 The case file (faustcheck.cases) gives the programs, the -I directories, the
@@ -20,11 +21,12 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 
 from . import baseline, cases, harness, runner, suites
 
-SUITES = ("extremes", "jumps", "reinit", "long", "list")
+SUITES = ("extremes", "jumps", "reinit", "long", "sr", "list")
 
 
 def _options(p, suite):
@@ -53,6 +55,15 @@ def _options(p, suite):
                        help="seconds after the warm-up whose gap the later ones are compared with")
         p.add_argument("--floor", type=float, default=1e-5, help="RMS below which a second is silence")
         p.add_argument("--timeout", type=int, default=1800, help="seconds per render")
+    elif suite == "sr":
+        p.add_argument("--rates", default=",".join(map(str, suites.SR_RATES)),
+                       help="comma-separated sample rates, the first one the reference")
+        p.add_argument("--seconds", type=float, default=suites.SR_SECONDS)
+        p.add_argument("--noise", choices=("multisine", "keep"), default="multisine",
+                       help="no.noise and no.multinoise: the same multisine at every rate (default), "
+                            "or the library's, another sequence at each rate")
+        p.add_argument("--input", choices=("noise", "zero"), default="noise",
+                       help="the inputs: another pattern of the multisine (default), or zero")
     if suite in ("extremes", "jumps", "reinit"):
         p.add_argument("--precision", choices=("single", "double"), default="single")
 
@@ -101,12 +112,14 @@ def main(argv=None):
     if why:
         print(f"faustcheck {suite}: {why}", file=sys.stderr)
         return 2
-    if suite in ("extremes", "jumps"):
+    if suite in ("extremes", "jumps", "sr"):
         args.rates = [int(r) for r in str(args.rates).split(",")]
     args.baseline = args.baseline or cases.baseline_path(conf, suite)
     t0 = time.time()
     if suite == "long":
         return _long(selected, args, t0)
+    if suite == "sr":
+        return _sr(selected, args, t0)
 
     check = {"extremes": suites.extremes, "jumps": suites.jumps, "reinit": suites.reinit}[suite]
 
@@ -170,6 +183,46 @@ def _long(selected, args, t0):
         return 1
     print(f"[long] OK ({summary})")
     return 0
+
+
+def _sr(selected, args, t0):
+    """The sr suite: the multisine noise prepared and checked once, then the runner's
+    verdicts, a deviation being the run of its key ({key: {"fail"}})."""
+    with tempfile.TemporaryDirectory() as tmp:
+        args.noise_dir = None
+        if args.noise == "multisine":
+            try:
+                args.noise_dir = suites.noise_dir(suites.noise_source(args.faust), tmp)
+            except (RuntimeError, ValueError, OSError) as e:
+                print(f"faustcheck sr: {e}; or --noise keep", file=sys.stderr)
+                return 2
+            why = suites.noise_check(args.probe, args.noise_dir)
+            if why:
+                print(f"faustcheck sr: {why}; or --noise keep", file=sys.stderr)
+                return 2
+
+        def named(case, a):
+            res = suites.sr(case, _case_args(case, "sr", a))
+            res["test"] = case.name
+            res["runs"] = {key: {"fail": msg} for key, msg in res.get("found", {}).items()}
+            return res
+
+        entries = baseline.accepted(args.baseline)
+        results, failures, stale = runner.run(selected, named, args, entries)
+    skipped = {r["test"]: r["skip"] for r in results if "skip" in r}
+    for name, why in skipped.items():
+        print(f"[sr] {name}: not judged, {why}")
+    # a case not judged keeps its entries: they are not known to be stale
+    stale = [line for line in stale if line.split(": ")[0] not in skipped]
+    runner.finish(args, results, failures, stale, entries,
+                  {"suite": "sr", "renderer": harness.describe(args), "rates": args.rates,
+                   "seconds": args.seconds, "noise": args.noise, "input": args.input},
+                  "Accepted deviations of `python -m faustcheck sr`, each with its reason.",
+                  reason=lambda run, why: baseline.TODO.format(why))
+    print(f"\n[sr] {len(selected)} cases at {', '.join(map(str, args.rates))} Hz by {harness.describe(args)} "
+          f"in {time.time() - t0:.0f} s: {len(set(failures))} failed"
+          + (f", {len(skipped)} not judged (silent, not finite or not rendered)" if skipped else ""))
+    return runner.exit_status(failures, args)
 
 
 if __name__ == "__main__":
