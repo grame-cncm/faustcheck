@@ -10,7 +10,8 @@ a dozen scripts each rewrote the same build, baseline, runner and faustprobe
 code. It left it so that a port gets, from a case file and nothing else, the
 checks the libraries have: controls at their extremes, controls jumping
 between their bounds, a second `init()`, long renders in single and double
-precision, and the same sound at every sample rate.
+precision, the same sound at every sample rate, and single against double
+precision at every rate.
 
 ## Install
 
@@ -62,7 +63,8 @@ root (`faustcheck/cases.py` documents every key):
                "jumps": "tests/jumps-baseline.json",
                "reinit": "tests/reinit-baseline.json",
                "long": "tests/long-baseline.json",
-               "sr": "tests/sr-baseline.json"}
+               "sr": "tests/sr-baseline.json",
+               "precision": "tests/precision-baseline.json"}
 }
 ```
 
@@ -75,6 +77,7 @@ python -m faustcheck jumps    faustcheck.json   # controls jumping between their
 python -m faustcheck reinit   faustcheck.json   # a second init() equals a fresh instance
 python -m faustcheck long     faustcheck.json   # 2 minutes at 192 kHz, single against double
 python -m faustcheck sr       faustcheck.json   # the same sound at 44.1, 96 and 192 kHz
+python -m faustcheck precision faustcheck.json  # -single against -double, 44.1 to 192 kHz
 ```
 
 Each prints what fails and what its baseline accepts, lists the baseline
@@ -90,8 +93,8 @@ project, with an accepted deviation.
 ## What each suite judges
 
 `faustcheck/suites.py` gives the details; in short, for each case, rendered
-with the inputs at zero (sr excepted), every button and checkbox pressed for
-the first half of the render:
+with the inputs at zero (sr and precision excepted), every button and
+checkbox pressed for the first half of the render:
 
 - **extremes**: every slider and number entry at its minimum, then at its
   maximum, then each alone at each bound, at 44.1 and 192 kHz: the output
@@ -136,12 +139,24 @@ the first half of the render:
   the inputs at zero; the multisine is written into a copy of the
   `noises.lib` of the last `-I` directory that has one (else of
   `faust -dspdir`), given to faustprobe as the last `-I`, and checked on
-  `no.noise` before the renders.
+  `no.noise` before the renders;
+- **precision**: one second in `-single` and in `-double` at 44.1, 48, 88.2,
+  96, 176.4 and 192 kHz, the inputs the multisine of sr (`--input zero`:
+  zero). An output that is not finite fails, and so does a level gap beyond
+  1e-3: the largest relative gap between the RMS of an output in single and
+  in double precision (a slow phase drift, which no sample-level threshold
+  would tolerate, leaves it alone). This is the check the others leave a
+  render that is not finite to, and the one that sees a constant gap, which
+  `long` does not judge: a direct-form filter whose poles, close to 1, move
+  when rounded to float (`fi.tf2` with a pole 1e-4 from 1: 43 % off). Its
+  baseline has faustlibraries' format: `expected` (outputs that differ by
+  definition, with the reason), `nonfinite` (the rates where `-single` may be
+  non-finite), `level` (the worst gap accepted, times `margin`).
 
 A render that is not finite with the default controls is not judged by
-extremes, jumps and reinit: that is a precision check's business; nor is a
+extremes, jumps and reinit: that is the business of precision; nor is a
 jump whose held bounds are not finite: extremes reports them; nor by sr a
-render that is silent or not finite at one rate.
+render that is silent or not finite at one rate: precision judges them.
 
 **The implementation matters in `-single`.** The LLVM backend (the C++ port)
 does not write the smoothers by their error as the C and C++ generators do
@@ -158,9 +173,9 @@ drifts in its baseline with that reason.
 |---|---|
 | `project` | the project checked: root, `-I` directories, test files, sources that invalidate a build, architecture, faustprobe implementation; `configure()` once |
 | `cases`, `__main__` | the case file and `python -m faustcheck` |
-| `suites` | the generic checks: `extremes`, `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`), `sr` (`sr_describe`, `sr_compare`, the multisine `noise_lib`, `noise_input`) |
+| `suites` | the generic checks: `extremes`, `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`), `sr` (`sr_describe`, `sr_compare`, the multisine `noise_lib`, `noise_input`), `precision` (`precision_measure`, `precision_verdict`, `precision_baseline`) |
 | `harness` | a test rendered by faustprobe with the schedule of faustlibraries' harnesses; finding and checking faustprobe; the controls in the order of the user interface (`faust -json`), their exact values (faustprobe) |
-| `baseline` | the two baseline formats, `{"comment", "accepted": {case: {key: reason}}}` and `{case: {"kinds", "reason"}}`, and their rule |
+| `baseline` | the two baseline formats, `{"comment", "accepted": {case: {key: reason}}}` and `{case: {"kinds", "reason"}}`, and their rule (precision's own format is `suites.precision_baseline`'s) |
 | `runner` | the options, thread pool, verdict loop, `--json` report and exit status of a script that checks every test |
 | `specs` | the `*_test` definitions of the project's test files, `-k`; the symbols of faustlibraries' split JSON export |
 | `build` | the AOT build of a test with the project's architecture, stamped with its commands and compiler versions, and its renders |

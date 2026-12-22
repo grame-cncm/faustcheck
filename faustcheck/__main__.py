@@ -5,6 +5,7 @@
     python -m faustcheck reinit   faustcheck.json
     python -m faustcheck long     faustcheck.json [--seconds 120 --rate 192000]
     python -m faustcheck sr       faustcheck.json [--rates 44100,96000,192000] [--noise keep]
+    python -m faustcheck precision faustcheck.json [--rates 44100,48000,96000,192000] [--input zero]
     python -m faustcheck list     faustcheck.json
 
 The case file (faustcheck.cases) gives the programs, the -I directories, the
@@ -26,7 +27,7 @@ import time
 
 from . import baseline, cases, harness, runner, suites
 
-SUITES = ("extremes", "jumps", "reinit", "long", "sr", "list")
+SUITES = ("extremes", "jumps", "reinit", "long", "sr", "precision", "list")
 
 
 def _options(p, suite):
@@ -64,6 +65,15 @@ def _options(p, suite):
                             "or the library's, another sequence at each rate")
         p.add_argument("--input", choices=("noise", "zero"), default="noise",
                        help="the inputs: another pattern of the multisine (default), or zero")
+    elif suite == "precision":
+        p.add_argument("--rates", default=",".join(map(str, suites.PRECISION_RATES)),
+                       help="comma-separated sample rates")
+        p.add_argument("--seconds", type=float, default=suites.PRECISION_SECONDS)
+        p.add_argument("--threshold", type=float, default=suites.PRECISION_THRESHOLD,
+                       help="the largest level gap between -single and -double accepted without a "
+                            "baseline entry")
+        p.add_argument("--input", choices=("noise", "zero"), default="noise",
+                       help="the inputs: the multisine of sr (default), or zero")
     if suite in ("extremes", "jumps", "reinit"):
         p.add_argument("--precision", choices=("single", "double"), default="single")
 
@@ -112,7 +122,7 @@ def main(argv=None):
     if why:
         print(f"faustcheck {suite}: {why}", file=sys.stderr)
         return 2
-    if suite in ("extremes", "jumps", "sr"):
+    if suite in ("extremes", "jumps", "sr", "precision"):
         args.rates = [int(r) for r in str(args.rates).split(",")]
     args.baseline = args.baseline or cases.baseline_path(conf, suite)
     t0 = time.time()
@@ -120,6 +130,8 @@ def main(argv=None):
         return _long(selected, args, t0)
     if suite == "sr":
         return _sr(selected, args, t0)
+    if suite == "precision":
+        return _precision(selected, args, t0)
 
     check = {"extremes": suites.extremes, "jumps": suites.jumps, "reinit": suites.reinit}[suite]
 
@@ -222,6 +234,39 @@ def _sr(selected, args, t0):
     print(f"\n[sr] {len(selected)} cases at {', '.join(map(str, args.rates))} Hz by {harness.describe(args)} "
           f"in {time.time() - t0:.0f} s: {len(set(failures))} failed"
           + (f", {len(skipped)} not judged (silent, not finite or not rendered)" if skipped else ""))
+    return runner.exit_status(failures, args)
+
+
+def _precision(selected, args, t0):
+    """The precision suite: faustlibraries' check_precision.py verdict and baseline format
+    (faustcheck.suites.precision_baseline)."""
+    old = baseline.load(args.baseline)
+    results, failures, stale = [], [], []
+    with cf.ThreadPoolExecutor(args.jobs) as pool:
+        for case, res in zip(selected, pool.map(
+                lambda c: suites.precision(c, _case_args(c, "precision", args)), selected)):
+            res["test"] = case.name
+            res["verdict"], res["reason"] = suites.precision_verdict(res, _case_args(case, "precision", args), old)
+            results.append(res)
+            if res["verdict"] not in ("ok", "expected"):
+                failures.append(case.name)
+                print(f"[fail] {case.name} ({res['file']}): {res['verdict']}, {res['reason']}", flush=True)
+            elif res["verdict"] == "ok":
+                stale += [f"{case.name}: {what}" for what in suites.precision_stale(res, old)]
+    if args.json:
+        with open(args.json, "w") as f:
+            json.dump({"suite": "precision", "renderer": harness.describe(args), "rates": args.rates,
+                       "seconds": args.seconds, "threshold": args.threshold, "input": args.input,
+                       "results": results}, f, indent=1)
+    if args.write_baseline:
+        baseline.dump(args.baseline, suites.precision_baseline(
+            results, old, args, "Accepted single/double precision debt of `python -m faustcheck precision`: "
+            "`expected`, the cases whose outputs differ by definition, each with its reason; `nonfinite`, "
+            "the rates where -single may be non-finite; `level`, the worst level gap accepted (x margin)."))
+    elif stale:
+        baseline.print_stale(stale, args.baseline)
+    print(f"\n[precision] {len(selected)} cases at {', '.join(map(str, args.rates))} Hz by "
+          f"{harness.describe(args)} in {time.time() - t0:.0f} s: {len(failures)} failed")
     return runner.exit_status(failures, args)
 
 

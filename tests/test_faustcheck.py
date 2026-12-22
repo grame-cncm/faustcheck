@@ -184,6 +184,34 @@ class SrTest(unittest.TestCase):
         self.assertIn("spectrum", suites.sr_compare(self.desc(comb)))
 
 
+class PrecisionTest(unittest.TestCase):
+    args = types.SimpleNamespace(threshold=1e-3, rates=[44100, 192000], seconds=0.1)
+
+    @staticmethod
+    def result(single, double, rates=(44100, 192000)):
+        res = {"test": "a_test", "rates": {}}
+        return suites.precision_rates(res, lambda sr: (single(sr), double(sr)), rates)
+
+    def test_measure_and_verdict(self):
+        t = lambda sr: np.arange(sr // 10)[:, None] / sr
+        d = lambda sr: np.sin(2 * np.pi * 440 * t(sr))
+        same = self.result(d, d)
+        self.assertEqual(suites.precision_verdict(same, self.args, {}), ("ok", ""))
+        louder = self.result(lambda sr: 1.01 * d(sr), d)
+        verdict, why = suites.precision_verdict(louder, self.args, {})
+        self.assertEqual(verdict, "level")
+        self.assertIn("1.0e-02", why)
+        # accepted up to its entry times the margin; stale once below threshold / margin
+        base = {"level": {"a_test": 0.01}, "margin": 2.0, "threshold": 1e-3}
+        self.assertEqual(suites.precision_verdict(louder, self.args, base)[0], "ok")
+        self.assertEqual(suites.precision_stale(same, base), ["level (now 0.0e+00, below 0.0005)"])
+        nan = self.result(lambda sr: d(sr) * np.nan, d)
+        self.assertEqual(suites.precision_verdict(nan, self.args, {}), ("nonfinite-single", "at 44100, 192000 Hz"))
+        written = suites.precision_baseline([louder, nan], {}, self.args, "c")
+        self.assertEqual(written["level"], {"a_test": 0.01})
+        self.assertEqual(written["nonfinite"], {"a_test": [44100, 192000]})
+
+
 class ExampleTest(unittest.TestCase):
     """The suites on examples/faustcheck.json, through `python -m faustcheck`."""
 
@@ -295,6 +323,31 @@ class ExampleTest(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("samples_test (rate.dsp) decay", r.stdout)
             self.assertNotIn("seconds_test", r.stdout.split("\n\n")[0])
+
+    def test_precision(self):
+        r = self.run_suite("precision", EXAMPLE, "--faustprobe", self.probe, "--rates", "44100,192000")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "float.dsp"), "w") as f:
+                f.write('import("stdfaust.lib");\n'
+                        '// a direct form whose poles, 1e-4 from 1, move when rounded to float\n'
+                        'tf2_test = no.noise : fi.tf2(1e-9, 2e-9, 1e-9, -1.9998, 0.99980002);\n'
+                        '// 1e40 overflows in float only\n'
+                        'big_test = os.osc(100) * hslider("g", 1e20, 1, 1e20, 1) * 1e20;\n'
+                        'fine_test = no.noise : fi.lowpass(2, 1000);\n')
+            conf = os.path.join(tmp, "faustcheck.json")
+            with open(conf, "w") as f:
+                json.dump({"tests": "*.dsp", "baselines": {"precision": "precision-baseline.json"}}, f)
+            r = self.run_suite("precision", conf, "--faustprobe", self.probe, "--rates", "44100,192000")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("tf2_test (float.dsp): level, level gap", r.stdout)
+            self.assertIn("big_test (float.dsp): nonfinite-single, at 44100, 192000 Hz", r.stdout)
+            self.assertNotIn("fine_test", r.stdout.split("\n\n")[0])
+            r = self.run_suite("precision", conf, "--faustprobe", self.probe, "--rates", "44100,192000",
+                               "--write-baseline")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = self.run_suite("precision", conf, "--faustprobe", self.probe, "--rates", "44100,192000")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     def test_reinit_and_long(self):
         r = self.run_suite("reinit", EXAMPLE, "--faustprobe", self.probe)

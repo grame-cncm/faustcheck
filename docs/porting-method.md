@@ -52,7 +52,8 @@ the effect apart:
                "jumps": "tests/jumps-baseline.json",
                "reinit": "tests/reinit-baseline.json",
                "long": "tests/long-baseline.json",
-               "sr": "tests/sr-baseline.json"}
+               "sr": "tests/sr-baseline.json",
+               "precision": "tests/precision-baseline.json"}
 }
 ```
 
@@ -61,9 +62,9 @@ minute (the FableSynth voice: 413 controls, faust-rs) gets
 `"options": {"jumps": {"alone": false}}`: `jumps` then renders all its
 controls jumping together, not each alone, which would take hours.
 
-Each case is rendered with its inputs at zero (`sr` feeds them a multisine)
-and every button and checkbox (a voice's `gate`) pressed for the first half
-of the render. Then:
+Each case is rendered with its inputs at zero (`sr` and `precision` feed
+them a multisine) and every button and checkbox (a voice's `gate`) pressed
+for the first half of the render. Then:
 
 | Suite | What it catches | Cost (TX81Z voice + effect, C++ port) |
 |---|---|---|
@@ -72,6 +73,7 @@ of the render. Then:
 | `reinit` | a state `instanceClear()` misses, a table filled at the first rate: a host that changes rate gets another sound than a fresh instance | 6 renders, 1 s |
 | `long` | in two minutes at 192 kHz, `-single` against `-double`: a non-finite sample, a growth, subnormal outputs (a CPU cost on hosts without flush-to-zero), a drift (a float phase or counter, a sliding sum, a rotation that loses its amplitude) | 4 renders, 3 s |
 | `sr` | two seconds at 44.1, 96 and 192 kHz in `-double`, the noises and the inputs made the same signal at every rate: a pole, a delay or a coefficient written in samples, which moves a resonance, a cutoff or a decay with the rate (the octave bands from 125 Hz to 4 kHz moving by 1 dB against each other, their level, the envelope's times) | 6 renders, 2 s |
+| `precision` | one second in `-single` and `-double` at six rates from 44.1 to 192 kHz: an output that is not finite, or a gap between the RMS levels of the two beyond 1e-3 (a direct-form filter whose poles near 1 move when rounded to float, a sum that loses its small terms): what the port ships in float, a plugin or a web page, against what it computes in double | 24 renders, 3 s |
 
 On a first run, a port usually finds something. The TX81Z port, tried in
 December 2026, passed `extremes` and `reinit` (and `jumps`, added later),
@@ -133,7 +135,9 @@ check-long:
 	$(FAUSTCHECK) long faustcheck.json --json test-results/long.json
 check-sr:
 	$(FAUSTCHECK) sr faustcheck.json --json test-results/sr.json
-check-robust: check-extremes check-jumps check-reinit check-long check-sr
+check-precision:
+	$(FAUSTCHECK) precision faustcheck.json --json test-results/precision.json
+check-robust: check-extremes check-jumps check-reinit check-long check-sr check-precision
 ```
 
 `check-robust` belongs next to the port's fidelity target (`check`,
