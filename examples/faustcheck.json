@@ -5,7 +5,8 @@
  "baselines": {
   "extremes": "extremes-baseline.json",
   "sr": "sr-baseline.json",
-  "pitch": "pitch-baseline.json"
+  "pitch": "pitch-baseline.json",
+  "clicks": "clicks-baseline.json"
  },
  "options": {
   "pitch": {

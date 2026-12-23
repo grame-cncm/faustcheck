@@ -57,16 +57,29 @@ faustcheck` runs them over the cases of a project (faustcheck.cases).
   reported as such. ARGS: probe, precision, rates, notes, seconds, gap, note,
   note_unit, gate, asked, asked_unit, voices, output, settings, at, cents,
   start, held, clarity.
+- `clicks`: each slider and number entry alone, jumping between its bounds
+  while the program sounds (a sine on the inputs, the buttons held): the jump
+  must make no click, that is no jump of the samples more than ARGS.db above
+  those from 2 to 50 ms around it (faustprobe's descriptor `click`). A gain, a
+  cutoff or a delay that is not smoothed reads 35 to 50 dB; through si.smoo, 21
+  at most. For a brighter sound, whose own jumps hide more, the limit is what a
+  step of half its level reads, 12 dB at least. What cannot be judged is said,
+  never counted as smooth: a control that a note writes, that changes nothing,
+  or whose sound is silent or too rough to show a click. ARGS: probe,
+  precision, rates, seconds, input, db, controls, hold, jobs, and slots, a
+  semaphore of as many renders at once over all the cases.
 
-All but `pitch` use the schedule of faustcheck.harness (inputs at zero, buttons and
-checkboxes pressed until half the run). A render that is not finite with the
+All but `pitch` and `clicks` use the schedule of faustcheck.harness (inputs at
+zero, buttons and checkboxes pressed until half the run). A render that is not finite with the
 default controls is not judged by `extremes` and `reinit`: it is the business
 of a precision check.
 """
 
+import concurrent.futures as cf
 import csv
 import math
 import os
+import re
 import subprocess
 import tempfile
 
@@ -258,6 +271,156 @@ def jumps(spec, args):
                                    f"{', '.join(f'{b:.3g}' for b in bounds)})")
             res["runs"][f"{key}@{sr}"] = run
     return res
+
+
+# ---------------------------------------------------------------------------
+# clicks
+
+# where in its eighth of the render jump k is, by the golden ratio: at equal steps, a sound of
+# 220, 440 or 2000 Hz would be at the same phase at all of them, maybe where it crosses zero
+CLICKS_PLACES = [0.3 + 0.1 * (k * 0.6180339887 % 1.0) for k in range(8)]
+CLICKS_SILENT_DB = -60.0     # the peak under which nothing is heard
+CLICKS_STEP_DB = 6.0         # the step that must show in a bright sound: half its level
+CLICKS_LEAST_DB = 12.0       # the lowest limit: a noise reads up to 4 dB, a click from 6
+CLICKS_NAMED = 8             # controls named in the summary of a case, per reason
+CLICKS_NOTE = ("freq", "key", "note", "gain", "vel", "velocity", "gate")  # what a note writes
+
+
+def clicks_names(ctrls):
+    """The name of each of CTRLS in the reports: its label, or its path when others have it."""
+    labels = [c["path"].rsplit("/", 1)[-1] for c in ctrls]
+    return [label if labels.count(label) == 1 else c["path"] for label, c in zip(labels, ctrls)]
+
+
+def clicks_schedule(c, frames):
+    """How control C jumps in a render of FRAMES: (the --at options, the value before and
+    after each jump). One jump in each eighth but the first, to the bounds of `jumps`."""
+    values = [c["init"] if b == 0 else c["max"] if b > 0 else c["min"] for b in JUMP_BOUNDS]
+    at = []
+    for k in range(1, 8):
+        at += ["--at", str(int(frames * (k + CLICKS_PLACES[k]) / 8)), f"{c['path']}={values[k]!r}"]
+    return at, list(zip(values, values[1:]))
+
+
+def clicks_shown(y):
+    """What a step of the whole level of a sound would read, dB: its peak over its largest
+    second difference, for the smoothest output of Y (frames x outputs). An edge of a
+    sawtooth is twice its peak: -6 dB, no click can be told from it."""
+    y = np.asarray(y, dtype=np.float64)
+    peak, bend = np.abs(y).max(axis=0), np.abs(np.diff(y, 2, axis=0)).max(axis=0)
+    heard = peak > 10.0 ** (CLICKS_SILENT_DB / 20.0)
+    return float(20.0 * np.log10(np.max(peak[heard] / np.maximum(bend[heard], 1e-12)))) if heard.any() else math.inf
+
+
+def clicks_judge(run, still, shown, moves, db):
+    """The verdict on a control: RUN and STILL are {"click", "click-at", "sample-peak"}, a value
+    per eighth, of the render where it jumps and of the one where nothing moves; SHOWN is
+    clicks_shown of the latter, MOVES the (before, after) of each jump. {"click", "limit"} (the
+    largest and the one accepted, dB), with "fail" or "skip" (why it is not judged)."""
+    # JSON has no -inf: a silence is null
+    read = lambda values: [-math.inf if v is None else v for v in values]
+    click, peak, own = read(run["click"]), read(run["sample-peak"]), read(still["click"])
+    if click == own and peak == read(still["sample-peak"]):
+        return {"skip": "it changes nothing here"}
+    limit = max(min(db, shown - CLICKS_STEP_DB), CLICKS_LEAST_DB)
+    if max(own[1:]) >= limit:
+        return {"skip": f"the program clicks by itself ({max(own[1:]):.0f} dB)"}
+    worst = max(range(1, 8), key=lambda k: click[k])
+    res = {"click": click[worst] if click[worst] > -math.inf else None, "limit": limit}
+    if click[worst] >= limit:
+        before, after = moves[worst - 1]
+        count = sum(v >= limit for v in click[1:])
+        res["fail"] = (f"a click of {click[worst]:.0f} dB when it goes from {before:g} to {after:g}, "
+                       f"at {run['click-at'][worst]:.3f} s ({count} of 7 jumps click)")
+    elif max(peak[1:]) < CLICKS_SILENT_DB:
+        res["skip"] = "silent"
+    elif shown - CLICKS_STEP_DB < CLICKS_LEAST_DB:
+        res["skip"] = f"the sound is too rough to show a click (a step of its whole level reads {shown:.0f} dB)"
+    return res
+
+
+def clicks(spec, args):
+    """The controls of SPEC, each jumping alone at each rate: one faustprobe run per control and
+    rate, and one where nothing moves. {"test", "file", "controls", "runs": {"CONTROL@RATE":
+    {"what", "click", "fail" | "skip" | "error"}}}, or with "skip" or "error"."""
+    res = _result(spec)
+    try:
+        if args.seconds < 0.8:
+            raise ValueError(f"--seconds {args.seconds:g}: the jumps would be less than 0.1 s apart")
+        listed = [c for c in harness.params(args.probe, spec, args.precision) if c["kind"] != "bargraph"]
+        fixed = {harness.resolve(listed, k)["path"]: float(v) for k, v in (args.hold or {}).items()}
+        wanted = re.compile(args.controls or "")
+    except (RuntimeError, ValueError, re.error, subprocess.TimeoutExpired) as e:
+        res["error"] = str(e)
+        return res
+    label = lambda c: c["path"].rsplit("/", 1)[-1]
+    played = any(label(c) == "gate" for c in listed)
+    # the buttons held, a checkbox (a bypass, a freeze) as it is
+    held = {c["path"]: c["max"] for c in listed if c["kind"] == "button" or label(c) == "gate"}
+    held.update(fixed)
+    ranged = [c for c in listed if c["kind"] in ("slider", "nentry") and c["path"] not in held
+              and c["max"] > c["min"] and wanted.search(c["path"])]
+    res["controls"] = len(ranged)
+    if not ranged:
+        return res
+    for sr in args.rates:
+        frames = int(round(sr * args.seconds))
+        options = ["--in", args.input, "-n", str(frames), "--sr", str(sr), "--quiet", "--non-finite", "report",
+                   "--describe", "click,click-at,sample-peak", "--describe-every", repr(args.seconds / 8),
+                   *(o for path, v in held.items() for o in ("--set", f"{path}={v!r}"))]
+
+        def render(more):
+            with args.slots:
+                doc, r = harness.run_json(args.probe, spec, [*options, *more], args.precision)
+            if doc is None:
+                raise RuntimeError(f"{harness.error_of(r)} at {sr} Hz")
+            out = doc["runs"][0]
+            if out["non_finite"] is not None:
+                return None
+            return {k: d["values"][:8] for k, d in out["describe_every"]["descriptors"].items()}
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = os.path.join(tmp, "out.npy")
+                still = render(["--out", path])
+                if still is None:
+                    res["skip"] = f"not finite at {sr} Hz"
+                    return res
+                shown = clicks_shown(np.load(path).reshape(frames, -1)[frames // 8:])  # past the onset
+        except (RuntimeError, subprocess.TimeoutExpired) as e:
+            res["error"] = str(e)
+            return res
+
+        def judge(c):
+            if played and label(c) in CLICKS_NOTE:
+                return {"skip": "a note writes it"}
+            at, moves = clicks_schedule(c, frames)
+            try:
+                run = render(at)
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                return {"error": str(e)}
+            return {"skip": "not finite (jumps)"} if run is None else clicks_judge(run, still, shown, moves, args.db)
+
+        with cf.ThreadPoolExecutor(args.jobs) as pool:
+            for name, c, judged in zip(clicks_names(ranged), ranged, pool.map(judge, ranged)):
+                res["runs"][f"{name}@{sr}"] = {"what": f"{name} jumping {c['min']:g} .. {c['max']:g}", **judged}
+    return res
+
+
+def clicks_summary(res):
+    """One line on the controls of RES: how many were judged, and which were not and why (the
+    first ones: the --json report has them all)."""
+    judged = sum("skip" not in r and "error" not in r for r in res["runs"].values())
+    why = {}
+    for key, r in res["runs"].items():
+        if "skip" in r:
+            names = why.setdefault(r["skip"], [])
+            if key.rsplit("@", 1)[0] not in names:
+                names.append(key.rsplit("@", 1)[0])
+    return (f"{judged} of {len(res['runs'])} controls judged"
+            + "".join(f"; not judged, {reason}: {', '.join(names[:CLICKS_NAMED])}"
+                      + (f" and {len(names) - CLICKS_NAMED} others" if len(names) > CLICKS_NAMED else "")
+                      for reason, names in why.items()))
 
 
 # ---------------------------------------------------------------------------

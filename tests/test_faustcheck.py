@@ -364,6 +364,72 @@ class PitchTest(unittest.TestCase):
                 harness.resolve(listed, name, ("slider",))
 
 
+class ClicksTest(unittest.TestCase):
+    """The verdicts of clicks, on values as faustprobe gives them (an eighth of the render each)."""
+
+    MOVES = [(0.5, 1.0), (1.0, 0.0), (0.0, 1.0), (1.0, 0.0), (0.0, 1.0), (1.0, 0.0), (0.0, 0.5)]
+
+    def values(self, click, peak=0.0, at=None):
+        return {"click": click, "click-at": at or [None] * 8, "sample-peak": [peak] * 8}
+
+    def judge(self, click, shown=49.0, peak=-1.0, still=None):
+        run = self.values(click, peak, [None if v is None or v < 6 else 0.25 * k + 0.1 for k, v in enumerate(click)])
+        return suites.clicks_judge(run, still or self.values([0.0] * 8), shown, self.MOVES, 26.0)
+
+    def test_schedule(self):
+        c = {"path": "/p/gain", "init": 0.5, "min": 0.0, "max": 1.0}
+        at, moves = suites.clicks_schedule(c, 96000)
+        self.assertEqual(moves, self.MOVES)
+        frames = [int(f) for f in at[1::3]]
+        self.assertEqual([f * 8 // 96000 for f in frames], list(range(1, 8)))
+        self.assertEqual([v.split("=")[1] for v in at[2::3]], ["1.0", "0.0", "1.0", "0.0", "1.0", "0.0", "0.5"])
+        # clear of each other's surroundings, and at every phase of a sound that repeats in a jump's eighth
+        self.assertGreater(min(np.diff(frames)), 0.1 * 48000)
+        for hz in (110.0, 220.0, 440.0, 1000.0, 2000.0):
+            turns = np.array(frames) * hz / 48000 % 0.5
+            self.assertGreater(np.max(np.abs(np.sin(2 * np.pi * turns))), 0.7, hz)
+
+    def test_names(self):
+        ctrls = [{"path": "/p/a/gain"}, {"path": "/p/b/gain"}, {"path": "/p/freq"}]
+        self.assertEqual(suites.clicks_names(ctrls), ["/p/a/gain", "/p/b/gain", "freq"])
+
+    def test_shown(self):
+        t = np.arange(48000) / 48000
+        sine, saw = np.sin(2 * np.pi * 443.7 * t), 2 * (110 * t % 1) - 1
+        self.assertAlmostEqual(suites.clicks_shown(sine[:, None]), 49.4, delta=0.1)
+        self.assertLess(suites.clicks_shown(0.1 * saw[:, None]), -5.5)
+        # the smoothest output counts, a silent one does not
+        self.assertAlmostEqual(suites.clicks_shown(np.stack([saw, sine, 0 * t], 1)), 49.4, delta=0.1)
+        self.assertEqual(suites.clicks_shown(0 * sine[:, None]), float("inf"))
+
+    def test_verdicts(self):
+        found = self.judge([0.0, 30.0, 0.0, 43.0, 0.0, 0.0, 0.0, 0.0])
+        self.assertIn("a click of 43 dB when it goes from 0 to 1, at 0.850 s (2 of 7 jumps click)", found["fail"])
+        smooth = self.judge([0.0] + [20.0] * 7)
+        self.assertEqual((smooth["limit"], "fail" in smooth, "skip" in smooth), (26.0, False, False))
+        # a brighter sound: the limit is what a step of half its level reads
+        self.assertIn("fail", self.judge([0.0] + [16.0] * 7, shown=21.0))
+        self.assertNotIn("fail", self.judge([0.0] + [14.0] * 7, shown=21.0))
+        # one that hides everything is not judged, unless the click is there
+        self.assertIn("too rough", self.judge([0.0] + [3.0] * 7, shown=-6.0)["skip"])
+        self.assertIn("fail", self.judge([0.0] + [40.0] * 7, shown=-6.0))
+
+    def test_summary(self):
+        runs = {f"c{i}@48000": {"what": "", "skip": "silent"} for i in range(10)}
+        line = suites.clicks_summary({"runs": {"gain@48000": {"what": "", "click": 3.0}, **runs}})
+        self.assertEqual(line, "1 of 11 controls judged; not judged, silent: c0, c1, c2, c3, c4, c5, c6, c7 "
+                               "and 2 others")
+
+    def test_not_judged(self):
+        self.assertIn("changes nothing", self.judge([0.0] * 8, peak=0.0)["skip"])
+        self.assertEqual(self.judge([None] * 8, peak=None)["skip"], "silent")
+        own = self.values([50.0, 0.0, 0.0, 33.0, 0.0, 0.0, 0.0, 0.0])
+        self.assertIn("clicks by itself (33 dB)", self.judge([40.0] * 8, still=own)["skip"])
+        # its onset is no click of the program
+        onset = self.values([50.0] + [0.0] * 7)
+        self.assertNotIn("skip", self.judge([50.0] + [1.0] * 7, still=onset))
+
+
 class ExampleTest(unittest.TestCase):
     """The suites on examples/faustcheck.json, through `python -m faustcheck`."""
 
@@ -389,7 +455,7 @@ class ExampleTest(unittest.TestCase):
     def test_list(self):
         r = self.run_suite("list", EXAMPLE)
         self.assertEqual([line.split("\t")[0] for line in r.stdout.splitlines()],
-                         ["filter_test", "adsr_test", "comb_test", "voice_test"])
+                         ["filter_test", "adsr_test", "comb_test", "voice_test", "level_test"])
 
     def test_extremes_accepts_the_comb(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -552,6 +618,34 @@ class ExampleTest(unittest.TestCase):
             r = self.run_suite("pitch", conf, "--faustprobe", self.probe, "-k", "shown", "--asked", "nothing")
             self.assertEqual(r.returncode, 1)
             self.assertIn("no bargraph nothing", r.stdout)
+
+    def test_clicks_on_the_example(self):
+        # two controls are accepted by clicks-baseline.json; the others are rough sounds, or a voice
+        if harness._missing(self.probe, "clicks"):
+            self.skipTest(f"{self.probe} has no descriptor click")
+        r = self.run_suite("clicks", EXAMPLE, "--faustprobe", self.probe)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("[clicks] level_test: 2 of 2 controls judged\n", r.stdout)
+        self.assertIn("[clicks] voice_test: 0 of 2 controls judged; not judged, a note writes it: freq, gain", r.stdout)
+        self.assertIn("comb_test: 0 of 1 controls judged; not judged, the sound is too rough", r.stdout)
+        self.assertNotIn("no longer needed", r.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            none = os.path.join(tmp, "none.json")
+            r = self.run_suite("clicks", EXAMPLE, "--faustprobe", self.probe, "--baseline", none)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("level_test (demo.dsp) trim jumping 0.5 .. 2 at 48000 Hz: a click of", r.stdout)
+            self.assertNotIn("volume jumping", r.stdout)
+            r = self.run_suite("clicks", EXAMPLE, "--faustprobe", self.probe, "--baseline", none,
+                               "--controls", "volume$")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            # held at 0, the volume leaves nothing to hear of the trim
+            r = self.run_suite("clicks", EXAMPLE, "-k", "level", "--faustprobe", self.probe, "--baseline", none,
+                               "--hold", '{"volume": 0}', "--seconds", "4")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("0 of 1 controls judged", r.stdout)
+            r = self.run_suite("clicks", EXAMPLE, "-k", "level", "--faustprobe", self.probe, "--hold", '{"nope": 0}')
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("no control nope", r.stdout)
 
     def test_reinit_and_long(self):
         r = self.run_suite("reinit", EXAMPLE, "--faustprobe", self.probe)

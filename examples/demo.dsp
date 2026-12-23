@@ -1,4 +1,4 @@
-// The cases of examples/faustcheck.json: four small programs.
+// The cases of examples/faustcheck.json: five small programs.
 import("stdfaust.lib");
 
 // a gain and a resonant lowpass, both bounded at every setting
@@ -14,3 +14,6 @@ comb_test = no.noise * 0.1 : fi.fb_comb(64, 63, 1, hslider("fb", 0.5, 0, 1.2, 0.
 // a voice that slides to each note: a portamento of 50 ms, which pitch reports
 voice_test = os.sawtooth(hslider("freq", 440, 50, 2000, 0.01) : si.smooth(ba.tau2pole(0.05)))
     * hslider("gain", 0.5, 0, 1, 0.01) * en.asr(0.01, 1, 0.1, button("gate"));
+
+// an effect: a volume that is smoothed, a trim that is not, which clicks reports
+level_test = _ * (hslider("volume", 0.5, 0, 1, 0.01) : si.smoo) * hslider("trim", 1, 0.5, 2, 0.1);

@@ -23,6 +23,7 @@ python -m faustcheck long     examples/faustcheck.json --seconds 12
 python -m faustcheck sr       examples/faustcheck.json
 python -m faustcheck precision examples/faustcheck.json
 python -m faustcheck pitch    examples/faustcheck.json
+python -m faustcheck clicks   examples/faustcheck.json     # a faustprobe of 23 December 2026 or later
 python3 -m pip install -e .                # how the projects install it (Xcode's Python 3.9: --user --no-build-isolation)
 ```
 
@@ -60,7 +61,9 @@ there).
    what all three do; a faustprobe change goes into the three in the same
    batch, never into one for faustcheck's sake. An option the suites start
    to use goes into `harness._NEEDED`, so that an older faustprobe is
-   refused with a message rather than failing in the middle of a run.
+   refused with a message rather than failing in the middle of a run; one
+   that a single suite uses, into `harness._NEEDED_BY`, so that an older
+   faustprobe still runs the others.
 5. **A suite is generic or it is not here.** A check moves into `suites`
    when it asks something of any Faust program and a second project needs
    it; a project's references, tolerances and cases stay in that project.

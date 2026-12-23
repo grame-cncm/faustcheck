@@ -94,13 +94,16 @@ def _provenance(path):
 # What the suites ask of faustprobe, and how its --help shows it: the options of
 # December 2026 (faust-rs b0081b7a, the C++ port e802366ea, the TypeScript port 33aebfe).
 _NEEDED = ("--segment", "reinit=", "--non-finite", "--points", "--bargraphs")
+# What one suite alone asks: a faustprobe without it still runs the others.
+# clicks: faust-rs 3d7744ef, the C++ port 4f4069f26, the TypeScript port 7b9d799.
+_NEEDED_BY = {"clicks": ("--describe-every", "click-at")}
 
 
-def _missing(path):
-    """The options of _NEEDED that faustprobe at PATH does not know."""
+def _missing(path, suite=None):
+    """What faustprobe at PATH does not know of _NEEDED, and of what SUITE adds to it."""
     r = subprocess.run([path, "--help"], capture_output=True, text=True, timeout=60)
     text = r.stdout + r.stderr
-    return [o for o in _NEEDED if o not in text]
+    return [o for o in _NEEDED + _NEEDED_BY.get(suite, ()) if o not in text]
 
 
 def _candidates(given, implementation):
@@ -114,11 +117,11 @@ def _candidates(given, implementation):
 
 
 @functools.lru_cache(maxsize=None)
-def find(given=None, implementation=None):
+def find(given=None, implementation=None, suite=None):
     """(faustprobe, None), or (None, why none is usable): GIVEN, then the places of
     IMPLEMENTATION (default: the project's), the first whose provenance names that
-    implementation (any, for `any`). The C++ port must also pass the isnan/isinf test of
-    its libfaust (commit 407e4d962 of Faust)."""
+    implementation (any, for `any`) and that knows what SUITE needs. The C++ port must also
+    pass the isnan/isinf test of its libfaust (commit 407e4d962 of Faust)."""
     implementation = implementation or project.get().faustprobe
     name = NAMES[implementation]
     seen, skipped = [], []
@@ -137,9 +140,10 @@ def find(given=None, implementation=None):
                 return None, f"{path} is not {name} (implementation {found!r})"
             skipped.append(f"{path} is the {found} implementation")
             continue
-        missing = _missing(path)
+        missing = _missing(path, suite)
         if missing:
-            why = f"{path} ({found}) is older than December 2026: it lacks {', '.join(missing)}"
+            since = "23 December 2026" if suite in _NEEDED_BY else "December 2026"
+            why = f"{path} ({found}) is older than {since}: it lacks {', '.join(missing)}"
             if cand == given or implementation != "any":
                 return None, f"{why}; rebuild it ({HOW_TO_GET[found or 'any']})"
             skipped.append(why)

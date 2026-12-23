@@ -11,8 +11,8 @@ code. It left it so that a port gets, from a case file and nothing else, the
 checks the libraries have: controls at their extremes, controls jumping
 between their bounds, a second `init()`, long renders in single and double
 precision, the same sound at every sample rate, single against double
-precision at every rate, and the pitch an instrument plays against the one it
-is asked for.
+precision at every rate, the pitch an instrument plays against the one it
+is asked for, and the clicks of a control that is not smoothed.
 
 ## Install
 
@@ -35,7 +35,8 @@ python3 -m pip install --user --no-build-isolation -e faustcheck
 ```
 
 and one faustprobe of December 2026 or later (it needs `--segment`,
-`--check reinit=`, `--points`, `--non-finite`, `--bargraphs`):
+`--check reinit=`, `--points`, `--non-finite`, `--bargraphs`; for `clicks`, one of
+23 December 2026, with `--describe-every` and the descriptor `click`):
 
 | Implementation | Where | Found through |
 |---|---|---|
@@ -66,7 +67,8 @@ root (`faustcheck/cases.py` documents every key):
                "long": "tests/long-baseline.json",
                "sr": "tests/sr-baseline.json",
                "precision": "tests/precision-baseline.json",
-               "pitch": "tests/pitch-baseline.json"}
+               "pitch": "tests/pitch-baseline.json",
+               "clicks": "tests/clicks-baseline.json"}
 }
 ```
 
@@ -81,6 +83,7 @@ python -m faustcheck long     faustcheck.json   # 2 minutes at 192 kHz, single a
 python -m faustcheck sr       faustcheck.json   # the same sound at 44.1, 96 and 192 kHz
 python -m faustcheck precision faustcheck.json  # -single against -double, 44.1 to 192 kHz
 python -m faustcheck pitch    faustcheck.json   # the pitch played against the pitch asked, note by note
+python -m faustcheck clicks   faustcheck.json   # controls that click when they move, one by one
 ```
 
 Each prints what fails and what its baseline accepts, lists the baseline
@@ -97,7 +100,8 @@ project, with an accepted deviation.
 
 `faustcheck/suites.py` gives the details; in short, for each case, rendered
 with the inputs at zero (sr and precision excepted), every button and
-checkbox pressed for the first half of the render (pitch plays notes instead):
+checkbox pressed for the first half of the render (pitch plays notes instead,
+clicks holds the buttons):
 
 - **extremes**: every slider and number entry at its minimum, then at its
   maximum, then each alone at each bound, at 44.1 and 192 kHz: the output
@@ -156,7 +160,10 @@ checkbox pressed for the first half of the render (pitch plays notes instead):
   definition, with the reason), `nonfinite` (the rates where `-single` may be
   non-finite), `level` (the worst gap accepted, times `margin`);
 - **pitch**: the notes of an instrument, at 44.1 and 192 kHz: every 5 ms, the
-  pitch played against the pitch asked (*The pitch of an instrument*, below).
+  pitch played against the pitch asked (*The pitch of an instrument*, below);
+- **clicks**: each slider and number entry alone, jumping between its bounds while
+  the program sounds, at 48 kHz: the jump must not be heard as a click (*Controls that
+  click*, below).
 
 A render that is not finite with the default controls is not judged by
 extremes, jumps and reinit: that is the business of precision; nor is a
@@ -167,7 +174,7 @@ does not judge a render that is not finite either.
 ### The pitch of an instrument
 
 A string that loses its pitch for 60 ms at each stroke, or dives by 94 cents
-for a tenth of a second in a held note, passes the six other suites, and an
+for a tenth of a second in a held note, passes the other suites, and an
 average over the notes, or the median of one, hides it: the port of a violin
 had both defects until it was compared by ear with another violin. `pitch`
 follows each note from end to end.
@@ -228,6 +235,36 @@ pitch as soon as they are about as loud: such a program needs `voices`.
 The baseline accepts a deviation by note, at every rate: `start:55`,
 `held:69~71`, `start:55+bow_change`, `held:55:far` for a setting.
 
+### Controls that click
+
+`jumps` asks that a control does not make the output explode; a gain read as it is
+passes it, and clicks each time an automation, a preset or a mouse moves it.
+
+**What is rendered.** Two seconds for each slider and number entry, which jumps to its
+bounds in the middle of the sound, one jump every quarter of a second (max, min, max, min,
+max, min, default), the others at their default. The inputs get a sine of 443.7 Hz, since
+a step shows in a smooth sound only (`--input`, as faustprobe's `--in`); the buttons are held, the
+checkboxes left as they are (a bypass would hide everything), and `"hold": {"wet": 1}`
+holds other controls at a value.
+
+**What is judged.** faustprobe's descriptor `click`: the largest second difference of the
+output against those from 2 to 50 ms around it. A gain, a delay or a dry/wet mix that is not
+smoothed reads 40 to 50 dB there, an unsmoothed cutoff 35; through `si.smoo`, all read 21 at
+most. The limit is 26 dB (`db`). In a brighter sound a step shows less: the limit is then what a
+step of half its level reads, 12 dB at least.
+
+**What is not judged** is said, with the reason, never counted as smooth: a control that
+a note writes (`freq`, `key`, `gain`, `velocity`..., in a program that has a `gate`), that
+changes nothing with the others at their default (an effect whose mix is at 0: `hold`), a
+sound that is silent, that clicks by itself, or too rough to show a click. A sawtooth and
+a noise hide any step: give the effect another `--input`, or check the control on a
+smoother sound.
+
+A selector between two sounds jumps by design: the baseline accepts it, by the name of the
+control (`"voice": {"mode": "a choice, not a movement"}`), or `"controls"`, a regex on the paths,
+leaves it out. An unsmoothed cutoff can pass in a bright sound, where its transient is weaker
+than the sound's own edges.
+
 **The implementation matters in `-single`.** The LLVM backend (the C++ port)
 does not write the smoothers by their error as the C and C++ generators do
 (Faust 727996a11), so that a long `-single` render of a program with a
@@ -243,7 +280,7 @@ drifts in its baseline with that reason.
 |---|---|
 | `project` | the project checked: root, `-I` directories, test files, sources that invalidate a build, architecture, faustprobe implementation; `configure()` once |
 | `cases`, `__main__` | the case file and `python -m faustcheck` |
-| `suites` | the generic checks: `extremes`, `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`), `sr` (`sr_describe`, `sr_compare`, the multisine `noise_lib`, `noise_input`), `precision` (`precision_measure`, `precision_verdict`, `precision_baseline`), `pitch` (`pitch_score`, `pitch_measure`, `pitch_verdict`) |
+| `suites` | the generic checks: `extremes`, `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`), `sr` (`sr_describe`, `sr_compare`, the multisine `noise_lib`, `noise_input`), `precision` (`precision_measure`, `precision_verdict`, `precision_baseline`), `pitch` (`pitch_score`, `pitch_measure`, `pitch_verdict`), `clicks` (`clicks_shown`, `clicks_judge`) |
 | `harness` | a test rendered by faustprobe with the schedule of faustlibraries' harnesses; finding and checking faustprobe; the controls in the order of the user interface (`faust -json`), their exact values (faustprobe) |
 | `baseline` | the two baseline formats, `{"comment", "accepted": {case: {key: reason}}}` and `{case: {"kinds", "reason"}}`, and their rule (precision's own format is `suites.precision_baseline`'s) |
 | `runner` | the options, thread pool, verdict loop, `--json` report and exit status of a script that checks every test |
@@ -289,4 +326,5 @@ the `--json` report of each `make` target that uses the package before the
 change and after, and compare them. That is how the package was extracted,
 in December 2026. Every option of faustprobe it relies on exists in the
 three implementations (a faustprobe change goes into all three in the same
-batch): when one is added, add it to `harness._NEEDED`.
+batch): when one is added, add it to `harness._NEEDED`, or to `harness._NEEDED_BY`
+when one suite alone needs it, so that an older faustprobe still runs the others.

@@ -7,6 +7,7 @@
     python -m faustcheck sr       faustcheck.json [--rates 44100,96000,192000] [--noise keep]
     python -m faustcheck precision faustcheck.json [--rates 44100,48000,96000,192000] [--input zero]
     python -m faustcheck pitch    faustcheck.json [--notes 55,62,69~71] [--cents 30]
+    python -m faustcheck clicks   faustcheck.json [--db 26] [--controls REGEX]
     python -m faustcheck list     faustcheck.json
 
 The case file (faustcheck.cases) gives the programs, the -I directories, the
@@ -24,11 +25,12 @@ import os
 import re
 import sys
 import tempfile
+import threading
 import time
 
 from . import baseline, cases, harness, runner, suites
 
-SUITES = ("extremes", "jumps", "reinit", "long", "sr", "precision", "pitch", "list")
+SUITES = ("extremes", "jumps", "reinit", "long", "sr", "precision", "pitch", "clicks", "list")
 
 
 def _options(p, suite):
@@ -105,7 +107,18 @@ def _options(p, suite):
         p.add_argument("--clarity", type=float, default=0.2,
                        help="the difference from one period to the next of a clear pitch (0: none; 0.2: that of a "
                             "noise 6 dB under the tone)")
-    if suite in ("extremes", "jumps", "reinit", "pitch"):
+    elif suite == "clicks":
+        p.add_argument("--rates", default="48000", help="comma-separated sample rates")
+        p.add_argument("--seconds", type=float, default=2.0, help="of each render: a jump in each eighth but the first")
+        p.add_argument("--input", default="sine:443.7",
+                       help="the inputs, as faustprobe's --in: a smooth sound, for a click to show")
+        p.add_argument("--db", type=float, default=26.0,
+                       help="the largest jump of the samples accepted, against those from 2 to 50 ms around it (less "
+                            "for a bright sound: what a step of half its level reads)")
+        p.add_argument("--controls", help="regex on the paths of the controls judged (default: all)")
+        p.add_argument("--hold", type=json.loads,
+                       help='JSON, controls held at a value during the renders: {"wet": 1, "bypass": 0}')
+    if suite in ("extremes", "jumps", "reinit", "pitch", "clicks"):
         p.add_argument("--precision", choices=("single", "double"), default="single")
 
 
@@ -149,11 +162,11 @@ def main(argv=None):
             print(f"{c.name}\t{c[0]}\t{c[1]}")
         return 0
     args.aot = False
-    args.probe, why = harness.find(args.faustprobe)
+    args.probe, why = harness.find(args.faustprobe, suite=suite)
     if why:
         print(f"faustcheck {suite}: {why}", file=sys.stderr)
         return 2
-    if suite in ("extremes", "jumps", "sr", "precision", "pitch"):
+    if suite in ("extremes", "jumps", "sr", "precision", "pitch", "clicks"):
         args.rates = [int(r) for r in str(args.rates).split(",")]
     args.baseline = args.baseline or cases.baseline_path(conf, suite)
     t0 = time.time()
@@ -165,6 +178,8 @@ def main(argv=None):
         return _precision(selected, args, t0)
     if suite == "pitch":
         return _pitch(selected, args, t0)
+    if suite == "clicks":
+        return _clicks(selected, args, t0)
 
     check = {"extremes": suites.extremes, "jumps": suites.jumps, "reinit": suites.reinit}[suite]
 
@@ -331,6 +346,43 @@ def _pitch(selected, args, t0):
     print(f"\n[pitch] {len(selected)} cases at {', '.join(map(str, args.rates))} Hz by {harness.describe(args)} "
           f"in {time.time() - t0:.0f} s: {len(set(failures))} failed"
           + (f", {len(skipped)} not judged" if skipped else ""))
+    return runner.exit_status(failures, args)
+
+
+def _clicks(selected, args, t0):
+    """The clicks suite: the runner's verdicts, then a line per case that says which controls
+    were not judged and why."""
+    args.slots = threading.BoundedSemaphore(args.jobs)
+
+    def named(case, a):
+        res = suites.clicks(case, _case_args(case, "clicks", a))
+        res["test"] = case.name
+        return res
+
+    entries = baseline.accepted(args.baseline)
+    setting = lambda key: key.rsplit("@", 1)[0]
+    results, failures, stale = runner.run(selected, named, args, entries, setting,
+                                          lambda key, r: f"{r['what']} at {key.rsplit('@', 1)[1]} Hz")
+    unknown = set()
+    for r in results:
+        if "skip" in r:
+            print(f"[clicks] {r['test']}: not judged, {r['skip']}")
+            unknown.update(f"{r['test']}: {k}" for k in entries.get(r["test"], {}))
+        elif r["runs"]:
+            print(f"[clicks] {r['test']}: {suites.clicks_summary(r)}")
+            unknown.update(f"{r['test']}: {setting(k)}" for k, run in r["runs"].items() if "skip" in run)
+    # a control not judged keeps its entry: it is not known to be stale
+    stale = [line for line in stale if line not in unknown]
+    runner.finish(args, results, failures, stale, entries,
+                  {"suite": "clicks", "renderer": harness.describe(args), "rates": args.rates,
+                   "seconds": args.seconds, "input": args.input, "db": args.db},
+                  "Accepted deviations of `python -m faustcheck clicks`, each with its reason.",
+                  setting, reason=lambda run, why: baseline.TODO.format(why))
+    runs = [run for r in results for run in r["runs"].values()]
+    skipped = sum("skip" in run for run in runs)
+    print(f"\n[clicks] {len(selected)} cases, {len(runs)} controls at {', '.join(map(str, args.rates))} Hz by "
+          f"{harness.describe(args)} in {time.time() - t0:.0f} s: {len(set(failures))} failed"
+          + (f", {skipped} controls not judged" if skipped else ""))
     return runner.exit_status(failures, args)
 
 

@@ -1,0 +1,11 @@
+{
+ "comment": "Accepted deviations of `python -m faustcheck clicks`, each with its reason.",
+ "accepted": {
+  "filter_test": {
+   "q": "an example kept short: none of its controls is smoothed"
+  },
+  "level_test": {
+   "trim": "a trim set once, before playing: not smoothed by design"
+  }
+ }
+}
