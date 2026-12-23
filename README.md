@@ -10,8 +10,9 @@ a dozen scripts each rewrote the same build, baseline, runner and faustprobe
 code. It left it so that a port gets, from a case file and nothing else, the
 checks the libraries have: controls at their extremes, controls jumping
 between their bounds, a second `init()`, long renders in single and double
-precision, the same sound at every sample rate, and single against double
-precision at every rate.
+precision, the same sound at every sample rate, single against double
+precision at every rate, and the pitch an instrument plays against the one it
+is asked for.
 
 ## Install
 
@@ -34,7 +35,7 @@ python3 -m pip install --user --no-build-isolation -e faustcheck
 ```
 
 and one faustprobe of December 2026 or later (it needs `--segment`,
-`--check reinit=`, `--points`, `--non-finite`):
+`--check reinit=`, `--points`, `--non-finite`, `--bargraphs`):
 
 | Implementation | Where | Found through |
 |---|---|---|
@@ -64,7 +65,8 @@ root (`faustcheck/cases.py` documents every key):
                "reinit": "tests/reinit-baseline.json",
                "long": "tests/long-baseline.json",
                "sr": "tests/sr-baseline.json",
-               "precision": "tests/precision-baseline.json"}
+               "precision": "tests/precision-baseline.json",
+               "pitch": "tests/pitch-baseline.json"}
 }
 ```
 
@@ -78,6 +80,7 @@ python -m faustcheck reinit   faustcheck.json   # a second init() equals a fresh
 python -m faustcheck long     faustcheck.json   # 2 minutes at 192 kHz, single against double
 python -m faustcheck sr       faustcheck.json   # the same sound at 44.1, 96 and 192 kHz
 python -m faustcheck precision faustcheck.json  # -single against -double, 44.1 to 192 kHz
+python -m faustcheck pitch    faustcheck.json   # the pitch played against the pitch asked, note by note
 ```
 
 Each prints what fails and what its baseline accepts, lists the baseline
@@ -94,7 +97,7 @@ project, with an accepted deviation.
 
 `faustcheck/suites.py` gives the details; in short, for each case, rendered
 with the inputs at zero (sr and precision excepted), every button and
-checkbox pressed for the first half of the render:
+checkbox pressed for the first half of the render (pitch plays notes instead):
 
 - **extremes**: every slider and number entry at its minimum, then at its
   maximum, then each alone at each bound, at 44.1 and 192 kHz: the output
@@ -151,12 +154,79 @@ checkbox pressed for the first half of the render:
   when rounded to float (`fi.tf2` with a pole 1e-4 from 1: 43 % off). Its
   baseline has faustlibraries' format: `expected` (outputs that differ by
   definition, with the reason), `nonfinite` (the rates where `-single` may be
-  non-finite), `level` (the worst gap accepted, times `margin`).
+  non-finite), `level` (the worst gap accepted, times `margin`);
+- **pitch**: the notes of an instrument, at 44.1 and 192 kHz: every 5 ms, the
+  pitch played against the pitch asked (*The pitch of an instrument*, below).
 
 A render that is not finite with the default controls is not judged by
 extremes, jumps and reinit: that is the business of precision; nor is a
 jump whose held bounds are not finite: extremes reports them; nor by sr a
-render that is silent or not finite at one rate: precision judges them.
+render that is silent or not finite at one rate: precision judges them. pitch
+does not judge a render that is not finite either.
+
+### The pitch of an instrument
+
+A string that loses its pitch for 60 ms at each stroke, or dives by 94 cents
+for a tenth of a second in a held note, passes the six other suites, and an
+average over the notes, or the median of one, hides it: the port of a violin
+had both defects until it was compared by ear with another violin. `pitch`
+follows each note from end to end.
+
+**What is judged.** A program that has the controls of Faust's polyphony,
+`freq` (Hz) or `key` (MIDI), and `gate`. Any other is *not judged*, and the
+output says so: the `freq` of a filter asks for no pitch. `"note"` names the
+control when it has another name, or when there is no gate (the notes then
+follow each other).
+
+**What is played.** Five notes across the range of that control (within E1,
+41 Hz, and C7, 2.1 kHz), each held 1.5 s after 0.5 s of rest, the third
+slurred to the one a tone above. `"notes": "55,62,69~71"` gives others, in
+MIDI keys, `~` for a slur. `"at"` moves controls during every note, in seconds
+from its start, and a button pressed there (a new stroke of the bow) starts a
+part of its own. `"settings"` plays the notes with other settings of the
+controls, each under its name:
+
+```json
+{"dsp": "dsp/violin.dsp", "options": {"pitch": {
+  "at": [[0.8, {"bow_change": 1}], [0.85, {"bow_change": 0}]],
+  "settings": {"default": {}, "far": {"Bow_position": 25, "Bow_pressure": 75}}}}}
+```
+
+**The pitch asked** is that of the note control. An instrument with a vibrato
+or slides between notes moves away from it on purpose: give it a bargraph of
+the pitch it asks of its oscillator or string at each moment (`"asked":
+"asked_pitch"`, in Hz, or `"asked_unit": "midi"`; 0 when none is asked), or a
+larger `cents`.
+
+**The pitch played** is the lag, within 1.2 semitone of the period asked, at
+which the sound repeats best (`metrics.pitch_near`), over 18 ms or 2.2
+periods if they are longer (53 ms for a note at 41 Hz), within 2 cents. A
+sound that also repeats in a half, a third or a fifth of that period plays a
+harmonic of the pitch asked, and is counted off by an octave or more. A sound
+an octave below, or more than 1.2 semitone away, has *no clear pitch* there,
+and neither has a tone with a noise less than 6 dB under it (`clarity`).
+
+**The verdict**, for each note alone:
+
+- `start`: the time from its first sound to the pitch asked, held for 25 ms,
+  is at most 60 ms, or five periods if they are longer (`start`). A frequency
+  smoothed by `si.smoo` fails: from another octave it takes 70 ms;
+- `held`: after that, the sound is off the pitch by more than 30 cents
+  (`cents`), or without a clear pitch, for at most 2 % of the time (`held`).
+  The message gives both shares, the longest stretch, and the worst gap with
+  its time.
+
+**What is not judged** is said, never counted as in tune: a line per case
+gives the time that is silent (40 dB under the loudest moment of the note),
+the time under another note (what still sounded just before the note is less
+than 12 dB under it: a longer `gap` lets it end; or the bargraph `"voices"`,
+the number of notes that sound, is above 1), the time with no pitch asked, and
+the notes not judged at all. Two notes that sound together without the suite
+knowing it (a slur to another string while the first one rings) have no clear
+pitch as soon as they are about as loud: such a program needs `voices`.
+
+The baseline accepts a deviation by note, at every rate: `start:55`,
+`held:69~71`, `start:55+bow_change`, `held:55:far` for a setting.
 
 **The implementation matters in `-single`.** The LLVM backend (the C++ port)
 does not write the smoothers by their error as the C and C++ generators do
@@ -173,14 +243,14 @@ drifts in its baseline with that reason.
 |---|---|
 | `project` | the project checked: root, `-I` directories, test files, sources that invalidate a build, architecture, faustprobe implementation; `configure()` once |
 | `cases`, `__main__` | the case file and `python -m faustcheck` |
-| `suites` | the generic checks: `extremes`, `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`), `sr` (`sr_describe`, `sr_compare`, the multisine `noise_lib`, `noise_input`), `precision` (`precision_measure`, `precision_verdict`, `precision_baseline`) |
+| `suites` | the generic checks: `extremes`, `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`), `sr` (`sr_describe`, `sr_compare`, the multisine `noise_lib`, `noise_input`), `precision` (`precision_measure`, `precision_verdict`, `precision_baseline`), `pitch` (`pitch_score`, `pitch_measure`, `pitch_verdict`) |
 | `harness` | a test rendered by faustprobe with the schedule of faustlibraries' harnesses; finding and checking faustprobe; the controls in the order of the user interface (`faust -json`), their exact values (faustprobe) |
 | `baseline` | the two baseline formats, `{"comment", "accepted": {case: {key: reason}}}` and `{case: {"kinds", "reason"}}`, and their rule (precision's own format is `suites.precision_baseline`'s) |
 | `runner` | the options, thread pool, verdict loop, `--json` report and exit status of a script that checks every test |
 | `specs` | the `*_test` definitions of the project's test files, `-k`; the symbols of faustlibraries' split JSON export |
 | `build` | the AOT build of a test with the project's architecture, stamped with its commands and compiler versions, and its renders |
 | `tools`, `probe` | faust-rs's faustprobe: finding it, running it from a directory without libraries, its JSON, `.npy` and `--freqresp` |
-| `metrics` | spectral peak, cents, RMS, alias ratio |
+| `metrics` | spectral peak, cents, RMS, alias ratio, the pitch near an asked one (`pitch_near`) |
 
 A script of a project configures it, then uses the modules:
 

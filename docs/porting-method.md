@@ -53,7 +53,8 @@ the effect apart:
                "reinit": "tests/reinit-baseline.json",
                "long": "tests/long-baseline.json",
                "sr": "tests/sr-baseline.json",
-               "precision": "tests/precision-baseline.json"}
+               "precision": "tests/precision-baseline.json",
+               "pitch": "tests/pitch-baseline.json"}
 }
 ```
 
@@ -64,7 +65,7 @@ controls jumping together, not each alone, which would take hours.
 
 Each case is rendered with its inputs at zero (`sr` and `precision` feed
 them a multisine) and every button and checkbox (a voice's `gate`) pressed
-for the first half of the render. Then:
+for the first half of the render; `pitch` plays notes instead. Then:
 
 | Suite | What it catches | Cost (TX81Z voice + effect, C++ port) |
 |---|---|---|
@@ -74,6 +75,7 @@ for the first half of the render. Then:
 | `long` | in two minutes at 192 kHz, `-single` against `-double`: a non-finite sample, a growth, subnormal outputs (a CPU cost on hosts without flush-to-zero), a drift (a float phase or counter, a sliding sum, a rotation that loses its amplitude) | 4 renders, 3 s |
 | `sr` | two seconds at 44.1, 96 and 192 kHz in `-double`, the noises and the inputs made the same signal at every rate: a pole, a delay or a coefficient written in samples, which moves a resonance, a cutoff or a decay with the rate (the octave bands from 125 Hz to 4 kHz moving by 1 dB against each other, their level, the envelope's times) | 6 renders, 2 s |
 | `precision` | one second in `-single` and `-double` at six rates from 44.1 to 192 kHz: an output that is not finite, or a gap between the RMS levels of the two beyond 1e-3 (a direct-form filter whose poles near 1 move when rounded to float, a sum that loses its small terms): what the port ships in float, a plugin or a web page, against what it computes in double | 24 renders, 3 s |
+| `pitch` | an instrument only (`freq` or `key`, and `gate`): notes at 44.1 and 192 kHz, the pitch played against the pitch asked every 5 ms, the start of each note and its held part apart: a string crushed by its bow at each stroke, a note that dives while it is held, a frequency smoothed over 70 ms, a delay line tuned for one rate (more than 30 cents for more than 2 % of a held note, or more than 60 ms before the pitch asked) | 6 renders, 27 s (a violin with 3 settings, faust-rs) |
 
 On a first run, a port usually finds something. The TX81Z port, tried in
 December 2026, passed `extremes` and `reinit` (and `jumps`, added later),
@@ -86,6 +88,17 @@ with libfaust alike. Each failure is either fixed, or accepted in the
 suite's baseline with its reason (`--write-baseline` marks a new entry
 `TODO`; a reason is written by hand). A fix that makes an entry unnecessary
 removes it: faustcheck lists the entries no longer needed.
+
+`pitch`, added last, comes from the port of a physically modelled violin
+(faust-violin, December 2026). It passed the six other suites, and its notes
+were in tune on the average; yet the string lost its pitch at each new stroke
+and dived in held notes when the bow pressed hard. Over 72 notes, with the bow
+far from the bridge for two thirds of them, the held parts were off the pitch
+asked for 13.8 % of the time (98.5 % for the worst note), and for 0.2 % (3.3
+%) once the force of the bow followed its speed. Two lessons for a case file:
+play the notes with more than the default settings (`settings`), since the
+defect was slight there; and show the pitch asked on a bargraph (`asked`) when
+the instrument has a vibrato, 20 cents wide here for a tolerance of 30.
 
 Also run, once per change of the DSP, faustprobe's own checks:
 `faustprobe --check all` (`block`: the output does not depend on the block
@@ -137,7 +150,9 @@ check-sr:
 	$(FAUSTCHECK) sr faustcheck.json --json test-results/sr.json
 check-precision:
 	$(FAUSTCHECK) precision faustcheck.json --json test-results/precision.json
-check-robust: check-extremes check-jumps check-reinit check-long check-sr check-precision
+check-pitch:
+	$(FAUSTCHECK) pitch faustcheck.json --json test-results/pitch.json
+check-robust: check-extremes check-jumps check-reinit check-long check-sr check-precision check-pitch
 ```
 
 `check-robust` belongs next to the port's fidelity target (`check`,

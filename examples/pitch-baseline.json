@@ -1,0 +1,10 @@
+{
+ "comment": "Accepted deviations of `python -m faustcheck pitch`, each with its reason.",
+ "accepted": {
+  "voice_test": {
+   "start:45": "a portamento of 50 ms by design: the pitch comes within 30 cents of the note after 245 ms",
+   "start:45~57": "a portamento of 50 ms by design: the pitch comes within 30 cents of the note after 160 ms",
+   "start:69": "a portamento of 50 ms by design: the pitch comes within 30 cents of the note after 160 ms"
+  }
+ }
+}

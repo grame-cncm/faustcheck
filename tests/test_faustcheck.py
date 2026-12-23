@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, REPO)
 
-from faustcheck import baseline, cases, harness, project, suites  # noqa: E402
+from faustcheck import baseline, cases, harness, metrics, project, suites  # noqa: E402
 
 EXAMPLE = os.path.join(REPO, "examples", "faustcheck.json")
 
@@ -212,6 +212,158 @@ class PrecisionTest(unittest.TestCase):
         self.assertEqual(written["nonfinite"], {"a_test": [44100, 192000]})
 
 
+class PitchTest(unittest.TestCase):
+    args = types.SimpleNamespace(cents=30.0, start=0.06, held=0.02, clarity=0.2)
+    SR = 44100
+
+    def tone(self, hz, harmonics=30):
+        """A sawtooth that follows HZ, one frequency per sample."""
+        phase = 2 * np.pi * np.cumsum(hz) / self.SR
+        top = max(1, min(harmonics, int(18000 / hz.max())))
+        return sum(np.sin(k * phase) / k for k in range(1, top + 1))
+
+    def measure(self, cents, hz=220.0, asked=None, y=None, seconds=1.5, voices=None):
+        """The measures and the verdict of one note of HZ played CENTS (one per sample, or a
+        number) away."""
+        n = int(seconds * self.SR)
+        f = np.full(n, hz)
+        y = self.tone(f * metrics.ratio(cents)) if y is None else y
+        part = {"label": "57", "key": 57, "phrase": 0, "rested": True, "first": 0, "last": n}
+        m, = suites.pitch_measure(y, self.SR, [part], f if asked is None else asked, self.args, voices)
+        return m, suites.pitch_verdict(m, self.args)
+
+    def test_in_tune(self):
+        for hz in (41.2, 220.0, 987.8, 2093.0):
+            m, failed = self.measure(0.0, hz)
+            self.assertEqual(failed, {}, hz)
+            self.assertEqual((m["start"], m["off"], m["unclear"]), (0.0, 0.0, 0.0), hz)
+            self.assertLess(abs(m["worst"]), 2.0, hz)
+
+    def test_out_of_tune_by_a_known_interval(self):
+        for hz in (41.2, 220.0, 2093.0):
+            m, failed = self.measure(20.0, hz)
+            self.assertEqual(failed, {})
+            self.assertAlmostEqual(m["cents"], 20.0, delta=1.5)
+            m, failed = self.measure(-45.0, hz)
+            self.assertEqual(sorted(failed), ["held", "start"])
+            self.assertIsNone(m["start"])
+            self.assertAlmostEqual(m["cents"], -45.0, delta=1.5)
+            self.assertEqual(m["off"], 1.0)
+
+    def test_dive_in_a_held_note(self):
+        # 94 cents down for 80 ms: the median of the note does not move
+        t = np.arange(int(1.5 * self.SR)) / self.SR
+        m, failed = self.measure(np.where((t > 0.8) & (t < 0.88), -94.0, 0.0))
+        self.assertEqual(list(failed), ["held"])
+        self.assertEqual(m["start"], 0.0)
+        self.assertLess(abs(m["cents"]), 1.0)
+        self.assertAlmostEqual(m["longest"], 0.08, delta=0.02)
+        self.assertAlmostEqual(m["worst"], -94.0, delta=3.0)
+        self.assertAlmostEqual(m["worst_at"], 0.83, delta=0.05)
+
+    def test_late_start(self):
+        t = np.arange(int(1.5 * self.SR)) / self.SR
+        for late in (0.04, 0.12):
+            m, failed = self.measure(np.where(t < late, -80.0, 0.0))
+            self.assertAlmostEqual(m["start"], late, delta=0.012)
+            self.assertEqual(list(failed), ["start"] if late > 0.06 else [])
+        # five periods of a low note are longer than 60 ms
+        m, failed = self.measure(np.where(t < 0.1, -80.0, 0.0), 41.2)
+        self.assertAlmostEqual(m["limit"], 5 / 41.2)
+        self.assertEqual(failed, {})
+
+    def test_vibrato(self):
+        t = np.arange(int(1.5 * self.SR)) / self.SR
+        wave = np.sin(2 * np.pi * 5.6 * t)
+        self.assertEqual(self.measure(20 * wave)[1], {})
+        # wider than the tolerance: off the note asked, not off a pitch asked with its vibrato
+        self.assertEqual(list(self.measure(60 * wave)[1])[-1], "held")
+        self.assertEqual(self.measure(60 * wave, asked=220.0 * metrics.ratio(60 * wave))[1], {})
+
+    def test_another_note(self):
+        m, failed = self.measure(1200.0)  # repeats at the period asked too
+        self.assertAlmostEqual(m["cents"], 1200.0, delta=1.0)
+        self.assertEqual(sorted(failed), ["held", "start"])
+        for cents in (-1200.0, 200.0):    # nothing near the pitch asked
+            m, failed = self.measure(cents)
+            self.assertEqual(m["unclear"], 1.0)
+        noise = np.random.default_rng(1).uniform(-1, 1, int(1.5 * self.SR))
+        self.assertEqual(self.measure(0.0, y=noise)[0]["unclear"], 1.0)
+        tone = self.tone(np.full(len(noise), 220.0))
+        self.assertEqual(self.measure(0.0, y=tone / tone.std() + 0.316 * noise / noise.std())[1], {})
+
+    def test_not_judged(self):
+        n = int(1.5 * self.SR)
+        t = np.arange(n) / self.SR
+        tone = self.tone(np.full(n, 220.0))
+        # a decay: silent from 40 dB under its start, half a second here; an offset is no sound
+        m, failed = self.measure(0.0, y=tone * 10 ** (-80 * t / 20) + 0.5)
+        self.assertEqual(failed, {})
+        self.assertAlmostEqual(m["judged"], 0.5, delta=0.02)
+        self.assertGreater(m["silent"], 0.9)
+        m, failed = self.measure(0.0, y=np.zeros(n))
+        self.assertNotIn("limit", m)
+        self.assertEqual((m["judged"], failed), (0.0, {}))
+        # several notes for the last half second, says the program
+        m, failed = self.measure(np.where(t > 1.0, 100.0, 0.0), voices=np.where(t > 0.97, 2, 1))
+        self.assertEqual(failed, {})
+        self.assertGreater(m["masked"], 0.4)
+        # no pitch asked, then no time to hear one
+        self.assertEqual(self.measure(0.0, asked=np.zeros(n))[0]["unasked"], 1.5)
+        self.assertEqual(self.measure(0.0, 41.2, seconds=0.05)[0]["short"], 0.05)
+
+    def test_the_note_before_still_sounds(self):
+        n = self.SR
+        before, after = self.tone(np.full(2 * n, 220.0)), self.tone(np.full(n, 330.0))
+        note = {"key": 64, "phrase": 1, "rested": True, "label": "64", "first": n, "last": 2 * n}
+        for level, masked in ((0.0, False), (0.02, False), (0.5, True)):
+            y = before.copy()
+            y[n // 2:] *= level
+            y[n:] += after
+            m, = suites.pitch_measure(y, self.SR, [note], np.full(2 * n, 330.0), self.args)
+            self.assertEqual(m["judged"] == 0, masked, level)
+            self.assertEqual(suites.pitch_verdict(m, self.args), {}, level)
+
+    def test_score(self):
+        self.assertEqual(suites.pitch_notes("55,69~71.5"), [[55.0], [69.0, 71.5]])
+        self.assertEqual(suites.pitch_unit("/v/key"), "midi")
+        self.assertEqual(suites.pitch_unit("/v/freq"), "hz")
+        self.assertEqual(suites.pitch_unit("/v/freq", "midi"), "midi")
+        key = {"path": "/v/key", "kind": "slider", "init": 69.0, "min": 55.0, "max": 100.0}
+        freq = {"path": "/v/freq", "kind": "slider", "init": 440.0, "min": 50.0, "max": 2000.0}
+        gate = {"path": "/v/gate", "kind": "button", "init": 0.0, "min": 0.0, "max": 1.0}
+        bow = {"path": "/v/bow", "kind": "button", "init": 0.0, "min": 0.0, "max": 1.0}
+        self.assertEqual(suites.pitch_default_notes(key, "midi"), [[55.0], [65.0], [76.0, 78.0], [86.0], [96.0]])
+        self.assertEqual(suites.pitch_default_notes(freq, "hz"), [[32.0], [48.0], [64.0, 66.0], [79.0], [95.0]])
+        notes = [[69.0, 71.0], [69.0]]
+        at, parts, frames = suites.pitch_score(notes, freq, "hz", gate, [], 1.0, 0.5, 1000)
+        self.assertEqual([(p["label"], p["first"], p["last"]) for p in parts],
+                         [("69", 500, 1500), ("69~71", 1500, 2500), ("69#2", 3000, 4000)])
+        self.assertEqual(frames, 4500)
+        writes = [(int(at[i + 1]), at[i + 2]) for i in range(0, len(at), 3)]
+        self.assertEqual(writes[0], (500, "/v/freq=440.0"))
+        self.assertEqual([w for w in writes if "gate" in w[1]],
+                         [(500, "/v/gate=1.0"), (2500, "/v/gate=0.0"), (3000, "/v/gate=1.0"), (4000, "/v/gate=0.0")])
+        # a button pressed during the note starts a part, its release does not
+        moves = [(0.4, bow, 1.0, 0.0), (0.5, bow, 0.0, 0.0)]
+        at, parts, _ = suites.pitch_score([[69.0]], key, "midi", gate, moves, 1.0, 0.5, 1000)
+        self.assertEqual([(p["label"], p["first"], p["last"]) for p in parts],
+                         [("69", 500, 900), ("69+bow", 900, 1500)])
+        # without a gate the notes follow each other
+        at, parts, frames = suites.pitch_score(notes, key, "midi", None, [], 1.0, 0.5, 1000)
+        self.assertEqual([p["label"] for p in parts], ["69", "69~71", "71~69"])
+        self.assertEqual((parts[0]["first"], frames, parts[0]["rested"]), (0, 3000, False))
+
+    def test_resolve(self):
+        listed = [{"path": "/a/freq", "kind": "slider"}, {"path": "/b/freq", "kind": "slider"},
+                  {"path": "/a/hz", "kind": "bargraph"}]
+        self.assertEqual(harness.resolve(listed, "a/freq")["path"], "/a/freq")
+        self.assertEqual(harness.resolve(listed, "hz", ("bargraph",))["path"], "/a/hz")
+        for name in ("freq", "req", "hz"):
+            with self.assertRaises(ValueError):
+                harness.resolve(listed, name, ("slider",))
+
+
 class ExampleTest(unittest.TestCase):
     """The suites on examples/faustcheck.json, through `python -m faustcheck`."""
 
@@ -237,7 +389,7 @@ class ExampleTest(unittest.TestCase):
     def test_list(self):
         r = self.run_suite("list", EXAMPLE)
         self.assertEqual([line.split("\t")[0] for line in r.stdout.splitlines()],
-                         ["filter_test", "adsr_test", "comb_test"])
+                         ["filter_test", "adsr_test", "comb_test", "voice_test"])
 
     def test_extremes_accepts_the_comb(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -348,6 +500,58 @@ class ExampleTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             r = self.run_suite("precision", conf, "--faustprobe", self.probe, "--rates", "44100,192000")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_pitch_on_the_example(self):
+        # a portamento of 50 ms, accepted by pitch-baseline.json; the others are no instruments
+        r = self.run_suite("pitch", EXAMPLE, "--faustprobe", self.probe)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("[pitch] filter_test: not judged, not an instrument", r.stdout)
+        self.assertIn("[pitch] voice_test: 6 notes judged", r.stdout)
+        self.assertNotIn("no longer needed", r.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            r = self.run_suite("pitch", EXAMPLE, "--faustprobe", self.probe, "--rates", "44100",
+                               "--baseline", os.path.join(tmp, "none.json"))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("voice_test (demo.dsp) start of the note 45~57 at 44100 Hz: on the pitch asked after",
+                          r.stdout)
+            self.assertNotIn("held of the note", r.stdout)
+
+    def test_pitch_finds_a_dive_and_reads_the_bargraph(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "dive.dsp"), "w") as f:
+                f.write('import("stdfaust.lib");\n'
+                        'key = hslider("key", 60, 40, 80, 1);\n'
+                        'push = button("push");\n'
+                        '// 70 ms, 80 cents down, after each push\n'
+                        'dive = ba.if(ba.countdown(int(0.07 * ma.SR), push) > 0, -0.8, 0);\n'
+                        'vibrato = 0.6 * os.osc(6);\n'
+                        'tone(k) = os.sawtooth(ba.midikey2hz(k)) * en.asr(0.01, 1, 0.05, button("gate"));\n'
+                        'steady_test = tone(key) : attach(_, push);\n'
+                        'dive_test = tone(key + dive);\n'
+                        'vibrato_test = tone(key + vibrato) : attach(_, push);\n'
+                        'shown_test = vibrato_test : attach(_, key + vibrato : hbargraph("asked key", 0, 127));\n')
+            conf = os.path.join(tmp, "faustcheck.json")
+            with open(conf, "w") as f:
+                json.dump({"tests": "*.dsp", "options": {"pitch": {
+                    "rates": "44100", "notes": "45,64~67", "seconds": 1.0,
+                    "at": [[0.5, {"push": 1}], [0.6, {"push": 0}]]}}}, f)
+            report = os.path.join(tmp, "r.json")
+            r = self.run_suite("pitch", conf, "--faustprobe", self.probe, "--json", report)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            with open(report) as f:
+                runs = {res["test"]: {k: v.get("fail", "") for k, v in res["runs"].items()}
+                        for res in json.load(f)["results"]}
+            self.assertEqual(len(runs["steady_test"]), 12)  # 3 notes, 3 pushes, start and held
+            self.assertFalse(any(runs["steady_test"].values()), runs["steady_test"])
+            self.assertEqual([k for k, why in sorted(runs["dive_test"].items()) if why],
+                             ["start:45+push@44100", "start:64+push@44100", "start:67+push@44100"])
+            self.assertTrue(all(why for k, why in runs["vibrato_test"].items() if k.startswith("held")))
+            r = self.run_suite("pitch", conf, "--faustprobe", self.probe, "-k", "shown", "--asked", "asked_key",
+                               "--asked-unit", "midi")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = self.run_suite("pitch", conf, "--faustprobe", self.probe, "-k", "shown", "--asked", "nothing")
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("no bargraph nothing", r.stdout)
 
     def test_reinit_and_long(self):
         r = self.run_suite("reinit", EXAMPLE, "--faustprobe", self.probe)

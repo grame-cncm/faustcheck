@@ -93,7 +93,7 @@ def _provenance(path):
 
 # What the suites ask of faustprobe, and how its --help shows it: the options of
 # December 2026 (faust-rs b0081b7a, the C++ port e802366ea, the TypeScript port 33aebfe).
-_NEEDED = ("--segment", "reinit=", "--non-finite", "--points")
+_NEEDED = ("--segment", "reinit=", "--non-finite", "--points", "--bargraphs")
 
 
 def _missing(path):
@@ -255,14 +255,33 @@ def _controls(path, mtime, name, faust, includes):
     return tuple(walk(ui))
 
 
-def values(probe, spec, ctrls, precision="single"):
-    """CTRLS with the init, min and max that faustprobe reads from the program (the
-    values faust -json rounds to 6 digits), at the cost of one compilation."""
+def params(probe, spec, precision="single"):
+    """What faustprobe lists of SPEC (--list-params), at the cost of one compilation: its
+    controls and its bargraphs, dicts with path, kind, init, min and max."""
     doc, r = run_json(probe, spec, ["--list-params"], precision, timeout=600)
     if doc is None:
         raise RuntimeError(error_of(r))
-    exact = {c["path"]: c for c in doc["controls"]}
+    return doc["controls"]
+
+
+def values(probe, spec, ctrls, precision="single"):
+    """CTRLS with the init, min and max that faustprobe reads from the program (the
+    values faust -json rounds to 6 digits), at the cost of one compilation."""
+    exact = {c["path"]: c for c in params(probe, spec, precision)}
     return [{**c, **{k: float(exact[c["path"]][k]) for k in ("init", "min", "max")}} for c in ctrls]
+
+
+def resolve(listed, fragment, kinds=None):
+    """The one of LISTED (params) that FRAGMENT names, as faustprobe's --set reads it: a whole
+    path or the end of one; of KINDS only, when given. Raises ValueError when none or several."""
+    found = [c for c in listed if (kinds is None or c["kind"] in kinds)
+             and (c["path"] == fragment or c["path"].endswith("/" + fragment.lstrip("/")))]
+    exact = [c for c in found if c["path"] == fragment]
+    if len(exact or found) != 1:
+        what = "bargraph" if kinds == ("bargraph",) else "control"
+        raise ValueError(f"no {what} {fragment}" if not found else
+                         f"several {what}s {fragment}: {', '.join(c['path'] for c in found)}")
+    return (exact or found)[0]
 
 
 def switches(ctrls, frames):

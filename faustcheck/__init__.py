@@ -19,9 +19,10 @@ one module per concern:
   directory without libraries, reading its JSON, `.npy` and `--freqresp`;
 - `harness`: a test rendered by faustprobe (any of its three
   implementations) with the schedule of faustlibraries' harnesses;
-- `suites`: the generic checks, extremes, jumps, reinit, long, sr and precision;
+- `suites`: the generic checks, extremes, jumps, reinit, long, sr, precision and
+  pitch;
 - `cases`, `__main__`: a project's case file and `python -m faustcheck`;
-- `metrics`: spectral peak, cents, RMS, alias ratio.
+- `metrics`: spectral peak, cents, RMS, alias ratio, the pitch near an asked one.
 
 Pure Python with numpy. A change here is a change in every project that
 uses it: it must keep their verdicts (README.md, *Changing faustcheck*).
@@ -29,4 +30,4 @@ uses it: it must keep their verdicts (README.md, *Changing faustcheck*).
 
 from .project import configure, get  # noqa: F401
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"

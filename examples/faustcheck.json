@@ -4,6 +4,12 @@
  "tests": "*.dsp",
  "baselines": {
   "extremes": "extremes-baseline.json",
-  "sr": "sr-baseline.json"
+  "sr": "sr-baseline.json",
+  "pitch": "pitch-baseline.json"
+ },
+ "options": {
+  "pitch": {
+   "notes": "45~57,69"
+  }
  }
 }

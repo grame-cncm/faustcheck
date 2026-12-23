@@ -6,6 +6,7 @@
     python -m faustcheck long     faustcheck.json [--seconds 120 --rate 192000]
     python -m faustcheck sr       faustcheck.json [--rates 44100,96000,192000] [--noise keep]
     python -m faustcheck precision faustcheck.json [--rates 44100,48000,96000,192000] [--input zero]
+    python -m faustcheck pitch    faustcheck.json [--notes 55,62,69~71] [--cents 30]
     python -m faustcheck list     faustcheck.json
 
 The case file (faustcheck.cases) gives the programs, the -I directories, the
@@ -27,7 +28,7 @@ import time
 
 from . import baseline, cases, harness, runner, suites
 
-SUITES = ("extremes", "jumps", "reinit", "long", "sr", "precision", "list")
+SUITES = ("extremes", "jumps", "reinit", "long", "sr", "precision", "pitch", "list")
 
 
 def _options(p, suite):
@@ -74,7 +75,37 @@ def _options(p, suite):
                             "baseline entry")
         p.add_argument("--input", choices=("noise", "zero"), default="noise",
                        help="the inputs: the multisine of sr (default), or zero")
-    if suite in ("extremes", "jumps", "reinit"):
+    elif suite == "pitch":
+        p.add_argument("--rates", default="44100,192000", help="comma-separated sample rates")
+        p.add_argument("--notes", help="MIDI keys, separated by commas, slurred by ~: 55,62,69~71 (default: five "
+                                       "across the range of the note control, one slurred)")
+        p.add_argument("--seconds", type=float, default=1.5, help="seconds of each note")
+        p.add_argument("--gap", type=float, default=0.5, help="seconds of rest before each note not slurred")
+        p.add_argument("--note", help="the control that asks for a note (default: freq, else key, of a "
+                                      "program that has a gate)")
+        p.add_argument("--note-unit", choices=("hz", "midi"), help="its unit (default: midi for a label key or "
+                                                                   "note, else hz)")
+        p.add_argument("--gate", help="the control pressed during a note (default: gate, if there is one)")
+        p.add_argument("--asked", help="a bargraph of the pitch asked at each moment, vibrato and slides included; "
+                                       "0: none (default: the note control)")
+        p.add_argument("--asked-unit", choices=("hz", "midi"), help="its unit (default: as --note-unit)")
+        p.add_argument("--voices", help="a bargraph of the number of notes that sound: a moment with several is "
+                                        "not judged")
+        p.add_argument("--output", type=int, help="the output followed (default: the loudest)")
+        p.add_argument("--settings", type=json.loads,
+                       help='JSON, the settings to play the notes with: {"default": {}, "hard": {"pressure": 100}}')
+        p.add_argument("--at", type=json.loads,
+                       help='JSON, what moves during every note, in seconds from its start: '
+                            '[[0.8, {"bow_change": 1}], [0.9, {"bow_change": 0}]]; a button starts a part of its own')
+        p.add_argument("--cents", type=float, default=30.0, help="the largest gap to the pitch asked")
+        p.add_argument("--start", type=float, default=0.06,
+                       help="seconds a note may take to reach the pitch asked (or 5 periods, if longer)")
+        p.add_argument("--held", type=float, default=0.02,
+                       help="the share of the held part that may be off the pitch asked or without a clear one")
+        p.add_argument("--clarity", type=float, default=0.2,
+                       help="the difference from one period to the next of a clear pitch (0: none; 0.2: that of a "
+                            "noise 6 dB under the tone)")
+    if suite in ("extremes", "jumps", "reinit", "pitch"):
         p.add_argument("--precision", choices=("single", "double"), default="single")
 
 
@@ -122,7 +153,7 @@ def main(argv=None):
     if why:
         print(f"faustcheck {suite}: {why}", file=sys.stderr)
         return 2
-    if suite in ("extremes", "jumps", "sr", "precision"):
+    if suite in ("extremes", "jumps", "sr", "precision", "pitch"):
         args.rates = [int(r) for r in str(args.rates).split(",")]
     args.baseline = args.baseline or cases.baseline_path(conf, suite)
     t0 = time.time()
@@ -132,6 +163,8 @@ def main(argv=None):
         return _sr(selected, args, t0)
     if suite == "precision":
         return _precision(selected, args, t0)
+    if suite == "pitch":
+        return _pitch(selected, args, t0)
 
     check = {"extremes": suites.extremes, "jumps": suites.jumps, "reinit": suites.reinit}[suite]
 
@@ -267,6 +300,37 @@ def _precision(selected, args, t0):
         baseline.print_stale(stale, args.baseline)
     print(f"\n[precision] {len(selected)} cases at {', '.join(map(str, args.rates))} Hz by "
           f"{harness.describe(args)} in {time.time() - t0:.0f} s: {len(failures)} failed")
+    return runner.exit_status(failures, args)
+
+
+def _pitch(selected, args, t0):
+    """The pitch suite: the runner's verdicts, then a line per case that says how its notes
+    were on the average and what was not judged."""
+    def named(case, a):
+        res = suites.pitch(case, _case_args(case, "pitch", a))
+        res["test"] = case.name
+        return res
+
+    entries = baseline.accepted(args.baseline)
+    setting = lambda key: key.split("@")[0]
+    results, failures, stale = runner.run(selected, named, args, entries, setting,
+                                          lambda key, r: f"{r.get('what', key)} at {key.split('@')[1]} Hz")
+    skipped = {r["test"]: r["skip"] for r in results if "skip" in r}
+    for r in results:
+        if "skip" in r:
+            print(f"[pitch] {r['test']}: not judged, {r['skip']}")
+        elif r["parts"]:
+            print(f"[pitch] {r['test']}: {suites.pitch_summary(r)}")
+    # a case not judged keeps its entries: they are not known to be stale
+    stale = [line for line in stale if line.split(": ")[0] not in skipped]
+    runner.finish(args, results, failures, stale, entries,
+                  {"suite": "pitch", "renderer": harness.describe(args), "rates": args.rates,
+                   "cents": args.cents, "start": args.start, "held": args.held, "clarity": args.clarity},
+                  "Accepted deviations of `python -m faustcheck pitch`, each with its reason.",
+                  setting, reason=lambda run, why: baseline.TODO.format(why))
+    print(f"\n[pitch] {len(selected)} cases at {', '.join(map(str, args.rates))} Hz by {harness.describe(args)} "
+          f"in {time.time() - t0:.0f} s: {len(set(failures))} failed"
+          + (f", {len(skipped)} not judged" if skipped else ""))
     return runner.exit_status(failures, args)
 
 

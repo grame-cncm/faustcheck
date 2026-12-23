@@ -45,13 +45,26 @@ faustcheck` runs them over the cases of a project (faustcheck.cases).
   the baseline accepts it (precision_verdict, faustlibraries'
   check_precision.py, which judges its AOT builds the same way). ARGS:
   probe, rates, seconds, threshold, faust, input.
+- `pitch`: notes across the range of the control that asks for them (`freq` in
+  Hz, `key` in MIDI, or ARGS.note), each held for some seconds, then a rest,
+  one slurred to the next; every 5 ms, the pitch played (metrics.pitch_near)
+  against the one asked, that of the control or of a bargraph of the program
+  (ARGS.asked). Each note is judged alone, its start (the time until the pitch
+  asked is held) and its held part (the share of the time beyond ARGS.cents or
+  without a clear pitch) apart: an average over notes, or a median over one,
+  hides a string that loses its pitch for 60 ms at each stroke. Silence, what
+  another note covers and moments when nothing is asked are not judged, and
+  reported as such. ARGS: probe, precision, rates, notes, seconds, gap, note,
+  note_unit, gate, asked, asked_unit, voices, output, settings, at, cents,
+  start, held, clarity.
 
-All use the schedule of faustcheck.harness (inputs at zero, buttons and
+All but `pitch` use the schedule of faustcheck.harness (inputs at zero, buttons and
 checkboxes pressed until half the run). A render that is not finite with the
 default controls is not judged by `extremes` and `reinit`: it is the business
 of a precision check.
 """
 
+import csv
 import math
 import os
 import subprocess
@@ -59,7 +72,7 @@ import tempfile
 
 import numpy as np
 
-from . import harness, project
+from . import harness, metrics, project
 
 REINIT_PAIRS = [(48000, 48000), (44100, 192000), (192000, 44100)]
 
@@ -932,3 +945,322 @@ def precision_baseline(results, old, args, comment):
         "nonfinite": dict(sorted(nonfinite.items())),
         "level": dict(sorted(level.items())),
     }
+
+
+# ---------------------------------------------------------------------------
+# pitch
+
+PITCH_KEYS = (28, 96)        # the default notes: MIDI keys, within the range of the control
+PITCH_HOP = 0.005            # seconds between two measures of the pitch
+PITCH_HOLD = 0.025           # the pitch is reached when it is held that long
+PITCH_START_PERIODS = 5      # and reached within so many periods, for the lowest notes
+PITCH_FLOOR_DB = -40.0       # under the loudest moment of the note: silence
+PITCH_NOTE_FLOOR_DB = -60.0  # a note that much under the loudest one is silent
+PITCH_REST_DB = -12.0        # what sounds before a note masks it above that level against it
+PITCH_JUDGED = 0.05          # seconds: a note or a held part judged for less is not judged
+PITCH_NOT_JUDGED = {         # what is not judged, as pitch_summary says it
+    "silent": "silent",
+    "masked": "under another note (a longer gap lets the one before end)",
+    "unasked": f"with no pitch asked between {metrics.PITCH_RANGE[0]:g} and {metrics.PITCH_RANGE[1]:g} Hz",
+    "short": "in notes too short for their pitch"}
+
+
+def key_hz(key):
+    """The frequency of a MIDI key (69: 440 Hz)."""
+    return 440.0 * 2 ** ((key - 69) / 12)
+
+
+def pitch_unit(path, unit=None):
+    """`midi` or `hz`, the unit of a control or bargraph: UNIT when given, else that of its
+    label by the names of Faust's polyphony (`key`: MIDI; `freq` and any other: Hz)."""
+    return unit or ("midi" if path.rsplit("/", 1)[-1].lower() in ("key", "note", "midi") else "hz")
+
+
+def pitch_notes(text):
+    """The notes of TEXT, "55,62,69~71": phrases separated by commas, each a list of MIDI keys
+    slurred by `~`."""
+    return [[float(k) for k in phrase.split("~")] for phrase in str(text).split(",")]
+
+
+def pitch_default_notes(control, unit):
+    """Five notes across the range of the note CONTROL (a dict of harness.params) and
+    PITCH_KEYS, the third slurred to the one a tone above."""
+    lo, hi = control["min"], control["max"]
+    if unit == "hz":
+        lo, hi = (69 + 12 * math.log2(max(v, 1.0) / 440) for v in (lo, hi))
+    lo, hi = math.ceil(lo - 1e-6), math.floor(hi + 1e-6)
+    if max(lo, PITCH_KEYS[0]) <= min(hi, PITCH_KEYS[1]):
+        lo, hi = max(lo, PITCH_KEYS[0]), min(hi, PITCH_KEYS[1])
+    notes = [[float(round(lo + (hi - lo) * i / 4))] for i in range(5)]
+    middle = notes[2][0]
+    if hi - lo >= 4:
+        notes[2].append(middle + 2)
+    return [n for i, n in enumerate(notes) if n not in notes[:i]]
+
+
+def pitch_score(notes, control, unit, gate, gestures, seconds, gap, sr):
+    """How the NOTES (pitch_notes) are played at SR: (the --at options, the parts, the frames
+    of the render). CONTROL takes the note in its UNIT, GATE is pressed for each phrase, after
+    GAP seconds of rest (None: the notes follow each other). GESTURES, [(seconds, control,
+    value)], are written during every note, and the controls they move return to `home`, their
+    fourth item, when the next one starts. A part starts with a note, or with a button that a
+    gesture presses, and ends where the next one or the rest does: dicts with label, key,
+    first and last (frames), phrase (its index), rested (whether a rest comes before it)."""
+    writes, parts, t = [], [], 0.0
+    at = lambda when, path, value: writes.append((int(round(when * sr)), path, value))
+    if gate is None:
+        notes = [[key for phrase in notes for key in phrase]]
+    for p, phrase in enumerate(notes):
+        t += gap if gate else 0.0
+        for i, key in enumerate(phrase):
+            at(t, control["path"], key if unit == "midi" else key_hz(key))
+            for path, home in {c["path"]: home for _, c, _, home in gestures}.items():
+                at(t, path, home)
+            if gate and i == 0:
+                at(t, gate["path"], 1.0)
+            name = f"{phrase[i - 1]:g}~{key:g}" if i else f"{key:g}"
+            starts = [(0.0, name)]
+            for when, c, value, _ in gestures:
+                at(t + when, c["path"], value)
+                if value > 0 and c["kind"] in ("button", "checkbox"):
+                    starts.append((when, f"{key:g}+{c['path'].rsplit('/', 1)[-1]}"))
+            starts.sort(key=lambda s: s[0])
+            for (when, label), (end, _) in zip(starts, starts[1:] + [(seconds, "")]):
+                same = sum(1 for q in parts if q["label"].split("#")[0] == label)
+                parts.append({"label": label + (f"#{same + 1}" if same else ""), "key": key, "phrase": p, "rested": bool(gate),
+                              "first": int(round((t + when) * sr)), "last": int(round((t + end) * sr))})
+            t += seconds
+        if gate:
+            at(t, gate["path"], 0.0)
+    options = []
+    for frame, path, value in sorted(writes, key=lambda w: w[0]):
+        options += ["--at", str(frame), f"{path}={value!r}"]
+    return options, parts, int(round((t + (gap if gate else 0.0)) * sr))
+
+
+def pitch_judge(track, masked, unasked, lowest, loudest, args):
+    """The measures of one part: TRACK is metrics.pitch_near of it, MASKED and UNASKED say at
+    which of its times something else sounds and nothing is asked, LOWEST is the lowest
+    frequency asked, LOUDEST the level of the loudest part (dB). `judged`, and what is not,
+    `silent`, `masked`, `unasked`, `short` (seconds); when enough is judged,
+    `start` (seconds from the first sound to the pitch asked, None when it is never held),
+    `limit` (that accepted), `held` (the seconds judged after the start), `off` and `unclear`
+    (their shares beyond ARGS.cents, and without a clear pitch), `cents` (the median), `worst`
+    (cents) and `worst_at` (seconds in the part), `longest` (the longest stretch off the
+    pitch, seconds)."""
+    times, cents, difference, level = track
+    silent = level < max(level.max() + PITCH_FLOOR_DB, loudest + PITCH_NOTE_FLOOR_DB, 20 * math.log10(SR_SILENT))
+    masked = masked & ~silent
+    unasked = unasked & ~silent & ~masked
+    judged = ~(silent | masked | unasked)
+    span = lambda sel: round(float(sel.sum() * PITCH_HOP), 4)
+    m = {"judged": span(judged), "silent": span(silent), "masked": span(masked), "unasked": span(unasked),
+         "short": 0.0}
+    if m["judged"] < PITCH_JUDGED:
+        return m
+    clear = np.isfinite(cents) & (difference <= args.clarity)
+    right = judged & clear & (np.abs(np.where(clear, cents, 0.0)) <= args.cents)
+    hold = max(1, int(round(PITCH_HOLD / PITCH_HOP)))
+    runs = np.convolve(right, np.ones(hold), "valid") >= hold if len(right) >= hold else np.zeros(0, bool)
+    first = int(np.argmax(judged))
+    m["limit"] = max(args.start, PITCH_START_PERIODS / lowest)
+    if runs.any():
+        begin = int(np.argmax(runs))
+        m["start"] = round(float(times[begin] - times[first]), 4)
+    else:
+        begin = min(len(times), first + int(round(m["limit"] / PITCH_HOP)))
+        m["start"] = None
+    after = np.arange(len(times)) >= begin
+    held = judged & after
+    m["held"] = span(held)
+    if m["held"] < PITCH_JUDGED:
+        return m
+    m["off"] = float((held & clear & ~right).sum() / held.sum())
+    m["unclear"] = float((held & ~clear).sum() / held.sum())
+    longest = here = 0
+    for bad in (held & ~right):
+        here = here + 1 if bad else 0
+        longest = max(longest, here)
+    m["longest"] = round(longest * PITCH_HOP, 4)
+    if (held & clear).any():
+        m["cents"] = round(float(np.median(cents[held & clear])), 2)
+        worst = int(np.argmax(np.where(held & clear, np.abs(np.where(clear, cents, 0.0)), -1.0)))
+        m["worst"], m["worst_at"] = round(float(cents[worst]), 2), round(float(times[worst]), 4)
+    return m
+
+
+def pitch_verdict(m, args):
+    """{"start": message, "held": message} of what fails in the measures M of a part."""
+    found = {}
+    if "limit" not in m:
+        return found
+    if m["start"] is None:
+        found["start"] = f"never on the pitch asked for {PITCH_HOLD * 1000:.0f} ms"
+    elif m["start"] > m["limit"] + 1e-9:
+        found["start"] = f"on the pitch asked after {m['start'] * 1000:.0f} ms (limit {m['limit'] * 1000:.0f} ms)"
+    if m.get("off", 0.0) + m.get("unclear", 0.0) > args.held:
+        why = (f"off the pitch asked for {100 * (m['off'] + m['unclear']):.1f} % of the held part (limit "
+               f"{100 * args.held:g} %): {100 * m['off']:.1f} % beyond {args.cents:g} cents, "
+               f"{100 * m['unclear']:.1f} % without a clear pitch, {m['longest'] * 1000:.0f} ms at a stretch")
+        if "worst" in m:
+            why += f"; {m['worst']:+.0f} cents at {m['worst_at']:.2f} s, median {m['cents']:+.0f}"
+        found["held"] = why
+    return found
+
+
+def pitch_measure(y, sr, parts, asked, args, voices=None):
+    """The measures (pitch_judge) of each of PARTS (pitch_score) of Y, one output at SR: ASKED
+    is the frequency asked at each sample (0: none), VOICES how many notes the program says it
+    sounds (None: it does not say)."""
+    tracks = [metrics.pitch_near(y[p["first"]:p["last"]], sr, asked[p["first"]:p["last"]], PITCH_HOP)
+              for p in parts]
+    loudest = max((t[3].max() for t in tracks if t is not None), default=-math.inf)
+    low, high = metrics.PITCH_RANGE
+    rest, out = {}, []
+    for p, track in zip(parts, tracks):
+        if p["phrase"] not in rest:  # what still sounds just before the phrase
+            before = y[max(0, p["first"] - int(PITCH_JUDGED * sr)):p["first"]]
+            rest[p["phrase"]] = (10 * math.log10(max(float(np.var(before)), 1e-300))
+                                 if len(before) and p["rested"] else -math.inf)
+        if track is None:
+            want = asked[p["first"]:p["last"]]
+            why = "short" if ((want >= low) & (want <= high)).any() else "unasked"
+            out.append({**dict.fromkeys(PITCH_NOT_JUDGED, 0.0), "judged": 0.0,
+                        why: round((p["last"] - p["first"]) / sr, 4)})
+            continue
+        times, cents, difference, level = track
+        index = p["first"] + np.round(times * sr).astype(int)
+        masked = level + PITCH_REST_DB < rest[p["phrase"]]
+        if voices is not None:
+            masked = masked | (voices[index] > 1)
+        want = asked[p["first"]:p["last"]]
+        lowest = float(want[(want >= low) & (want <= high)].min())
+        unasked = ~((asked[index] >= low) & (asked[index] <= high))
+        out.append(pitch_judge(track, masked, unasked, lowest, loudest, args))
+    return out
+
+
+def _bargraphs(spec, args, options, paths, frames, block):
+    """The bargraphs PATHS of the render of OPTIONS at each of its FRAMES (faustprobe reads
+    them at the end of each BLOCK)."""
+    doc = harness.run(args.probe, spec, [*options, "--block", str(block), "--every", str(block), "--bargraphs"],
+                      args.precision)
+    rows = [line for line in doc.stdout.splitlines() if line and not line.startswith("#")]
+    if doc.returncode != 0 or not rows:
+        raise RuntimeError(harness.error_of(doc))
+    head, *rows = csv.reader(rows)
+    return [np.repeat([float(r[head.index(path)]) for r in rows], block)[:frames] for path in paths]
+
+
+def pitch(spec, args):
+    """The notes of SPEC, played and followed at each rate, in each of ARGS.settings: the pitch
+    of its loudest output (or ARGS.output) against the one asked, that of the note control or
+    of the bargraph ARGS.asked. {"test", "file", "runs": {"start:NOTE@RATE", "held:NOTE@RATE":
+    {"what", "fail"?}}, "parts": {"NOTE@RATE": measures}}, NOTE followed by ":SETTING" for the
+    settings other than `default`; or with "skip" (not an instrument, silent, not finite) or
+    "error". An instrument has the controls of Faust's polyphony, `freq` or `key` and `gate`;
+    any other program needs ARGS.note: the `freq` of a filter asks for no pitch."""
+    res = _result(spec)
+    res["parts"] = {}
+    try:
+        listed = harness.params(args.probe, spec, args.precision)
+    except (RuntimeError, subprocess.TimeoutExpired) as e:
+        res["error"] = str(e)
+        return res
+    settable = ("slider", "nentry", "button", "checkbox")
+    labels = {c["path"].rsplit("/", 1)[-1] for c in listed if c["kind"] in settable}
+    try:
+        if args.note:
+            control = harness.resolve(listed, args.note, ("slider", "nentry"))
+        else:
+            named = [n for n in ("freq", "key") if n in labels]
+            if not named or not (args.gate or "gate" in labels):
+                res["skip"] = "not an instrument: no control freq or key, with a gate (else name it: option note)"
+                return res
+            control = harness.resolve(listed, named[0], ("slider", "nentry"))
+        gate = None
+        if args.gate or "gate" in labels:
+            gate = harness.resolve(listed, args.gate or "gate", settable)
+        graphs = [harness.resolve(listed, g, ("bargraph",))["path"] for g in (args.asked, args.voices) if g]
+        unit = pitch_unit(control["path"], args.note_unit)
+        notes = pitch_notes(args.notes) if args.notes else pitch_default_notes(control, unit)
+        plans = []
+        for name, setting in (args.settings or {"default": {}}).items():
+            paths = {harness.resolve(listed, k, settable)["path"]: v for k, v in setting.items()}
+            gestures = []
+            for when, moved in args.at or []:
+                for k, value in moved.items():
+                    c = harness.resolve(listed, k, settable)
+                    gestures.append((float(when), c, float(value), float(paths.get(c["path"], c["init"]))))
+            plans.append((name, paths, gestures))
+    except ValueError as e:
+        res["error"] = str(e)
+        return res
+    silent = True
+    for sr in args.rates:
+        for name, paths, gestures in plans:
+            at, parts, frames = pitch_score(notes, control, unit, gate, gestures, args.seconds, args.gap, sr)
+            block = 64 * max(1, round(sr / 48000))
+            options = ["--in", "zero", "-n", str(frames), "--sr", str(sr), "--non-finite", "report",
+                       *(o for path, v in paths.items() for o in ("--set", f"{path}={v!r}")), *at]
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = os.path.join(tmp, "out.npy")
+                    r = harness.run(args.probe, spec, [*options, "--block", str(block), "--quiet", "--out", out],
+                                    args.precision)
+                    if not os.path.exists(out):
+                        raise RuntimeError(f"{harness.error_of(r)} at {sr} Hz")
+                    data = np.load(out).astype(np.float64).reshape(frames, -1)
+                if data.shape[1] == 0 or not np.isfinite(data).all():
+                    res["skip"] = f"no output or not finite at {sr} Hz"
+                    return res
+                read = iter(_bargraphs(spec, args, options, graphs, frames, block) if graphs else [])
+            except (RuntimeError, subprocess.TimeoutExpired) as e:
+                res["error"] = str(e)
+                return res
+            asked = np.zeros(frames)
+            if args.asked:
+                asked = next(read)
+                if pitch_unit(args.asked, args.asked_unit) == "midi":
+                    asked = np.where(asked > 0, key_hz(asked), 0.0)
+            else:
+                for p in parts:
+                    asked[p["first"]:p["last"]] = key_hz(p["key"])
+            voices = next(read) if args.voices else None
+            y = data[:, int(np.argmax(data.std(axis=0))) if args.output is None else args.output]
+            silent = silent and float(np.std(y)) < SR_SILENT
+            for p, m in zip(parts, pitch_measure(y, sr, parts, asked, args, voices)):
+                note = p["label"] + ("" if name == "default" else f":{name}")
+                res["parts"][f"{note}@{sr}"] = m
+                failed = pitch_verdict(m, args)
+                for kind, judged in (("start", "limit" in m), ("held", "off" in m)):
+                    if judged:
+                        run = {"what": f"{kind} of the note {note}"}
+                        if kind in failed:
+                            run["fail"] = failed[kind]
+                        res["runs"][f"{kind}:{note}@{sr}"] = run
+    if silent:
+        res["skip"] = "silent"
+    return res
+
+
+def pitch_summary(res):
+    """One line on the notes of RES: what was judged, the starts, the held parts, and what was
+    not judged and why."""
+    parts = list(res["parts"].values())
+    total = {k: sum(m[k] for m in parts) for k in ("judged", *PITCH_NOT_JUDGED)}
+    starts = [m["start"] for m in parts if m.get("start") is not None]
+    held = [m["off"] + m["unclear"] for m in parts if "off" in m]
+    line = f"{sum('limit' in m for m in parts)} notes judged for {total['judged']:.1f} s"
+    if starts:
+        line += (f"; on the pitch asked after {1000 * sum(starts) / len(starts):.0f} ms on average, "
+                 f"{1000 * max(starts):.0f} at worst")
+    if held:
+        line += f"; held part off it {100 * sum(held) / len(held):.1f} % of the time, {100 * max(held):.1f} at worst"
+    why = [f"{total[k]:.1f} s {what}" for k, what in PITCH_NOT_JUDGED.items() if total[k] >= 0.05]
+    none = [key for key, m in res["parts"].items() if "limit" not in m]
+    if why:
+        line += "; not judged: " + ", ".join(why)
+    if none:
+        line += f"; notes not judged at all: {', '.join(none)}"
+    return line
