@@ -16,6 +16,8 @@ is asked for, and the clicks of a control that is not smoothed.
 
 ## Install
 
+From PyPI, <https://pypi.org/project/faustcheck/>:
+
 ```bash
 python3 -m pip install faustcheck
 ```
