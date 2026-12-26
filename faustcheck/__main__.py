@@ -1,6 +1,7 @@
 """python -m faustcheck SUITE CASES.json: a generic check over the cases of a project.
 
     python -m faustcheck extremes faustcheck.json [-k REGEX] [--json FILE] [--write-baseline]
+    python -m faustcheck extremes faustcheck.json --input noise --random 60
     python -m faustcheck jumps    faustcheck.json
     python -m faustcheck reinit   faustcheck.json
     python -m faustcheck long     faustcheck.json [--seconds 120 --rate 192000]
@@ -40,6 +41,10 @@ def _options(p, suite):
         p.add_argument("--growth", type=float, default=100.0,
                        help="the peak a setting may reach, in times the larger of 1 and the default's"
                             + (" and the held bounds'" if suite == "jumps" else ""))
+    if suite == "extremes":
+        p.add_argument("--random", type=int, default=0, metavar="N",
+                       help="N more settings, every control at one of its bounds, drawn at random (the same "
+                            "ones at each run); all the combinations when there are no more than N (default: 0)")
     if suite == "jumps":
         p.add_argument("--block", type=int, default=512)
         p.add_argument("--together", dest="alone", action="store_false", default=True,
@@ -118,6 +123,11 @@ def _options(p, suite):
         p.add_argument("--controls", help="regex on the paths of the controls judged (default: all)")
         p.add_argument("--hold", type=json.loads,
                        help='JSON, controls held at a value during the renders: {"wet": 1, "bypass": 0}')
+    if suite in ("extremes", "jumps", "reinit", "long"):
+        p.add_argument("--input", default="zero",
+                       help="the inputs: zero (default), under which an effect is silent and not judged; noise, a "
+                            "white noise; or what faustprobe's --in takes (impulse, sine:440, file:PATH from the "
+                            "root of the project...)")
     if suite in ("extremes", "jumps", "reinit", "pitch", "clicks"):
         p.add_argument("--precision", choices=("single", "double"), default="single")
 
@@ -194,16 +204,27 @@ def main(argv=None):
     else:
         setting, where = (lambda k: k), (lambda k, r: k)
     results, failures, stale = runner.run(selected, named, args, entries, setting, where)
+    unknown, silences = set(), 0
+    for r in results:
+        why = [run["skip"] for run in r["runs"].values() if run.get("skip", "").startswith("silent")]
+        if why:
+            silences += len(why)
+            count = "" if len(why) == len(r["runs"]) else f"{len(why)} of {len(r['runs'])} runs "
+            print(f"[{suite}] {r['test']}: {count}not judged, {why[0]}")
+        unknown.update(f"{r['test']}: {s}" for s in suites.unjudged(entries.get(r["test"], {}), r))
+    # what this run did not judge keeps its entry: it is not known to be stale
+    stale = [line for line in stale if line not in unknown]
     runner.finish(args, results, failures, stale, entries,
-                  {"suite": suite, "renderer": harness.describe(args)},
+                  {"suite": suite, "renderer": harness.describe(args), "input": args.input},
                   f"Accepted deviations of `python -m faustcheck {suite}`, each with its reason.",
                   setting)
     runs = sum(len(r.get("runs", {})) for r in results)
-    skipped = sum(1 for r in results for run in r.get("runs", {}).values() if "skip" in run)
+    skipped = sum(1 for r in results for run in r.get("runs", {}).values() if "skip" in run) - silences
     print(f"\n[{suite}] {len(selected)} cases, {runs} runs by {harness.describe(args)} in "
           f"{time.time() - t0:.0f} s: {len(set(failures))} failed"
           + (f", {skipped} not judged ({'a held bound' if suite == 'jumps' else 'a render'} not finite)"
-             if skipped else ""))
+             if skipped else "")
+          + (f", {silences} not judged (silent)" if silences else ""))
     return runner.exit_status(failures, args)
 
 
@@ -219,24 +240,43 @@ def _case_args(case, suite, args):
 
 
 def _long(selected, args, t0):
-    results = {}
+    def check(case):
+        """(what suites.long finds, why the case is not judged or None)."""
+        own, silences = _case_args(case, "long", args), []
+
+        def render(spec, precision, a):
+            rows, err = suites.long_rows(spec, precision, a)
+            silences.append(None if err else suites.long_silent(spec, rows, a))
+            return rows, err
+
+        found = suites.long(case, own, render)[1]
+        return found, silences[0] if not found and all(silences) else None
+
+    results, skipped = {}, {}
     with cf.ThreadPoolExecutor(args.jobs) as pool:
-        for case, (_, found) in zip(selected, pool.map(lambda c: suites.long(c, _case_args(c, "long", args)),
-                                                       selected)):
+        for case, (found, why) in zip(selected, pool.map(check, selected)):
             results[case.name] = found
+            if why:
+                skipped[case.name] = why
+                print(f"[long] {case.name}: not judged, {why}")
     if args.json:
         with open(args.json, "w") as f:
-            json.dump(results, f, indent=1, sort_keys=True)
+            json.dump({name: {**found, "skip": skipped[name]} if name in skipped else found
+                       for name, found in results.items()}, f, indent=1, sort_keys=True)
     old = baseline.load(args.baseline)
     if args.write_baseline:
         new = baseline.write_kinds(args.baseline, results, old)
         print(f"[long] baseline written: {len(new)} entries ({args.baseline})")
         return 0
     problems, stale = baseline.judge_kinds(results, old, args.baseline)
+    # a case not judged keeps its entry: it is not known to be stale
+    stale = [line for line in stale if line.split(": ")[0] not in skipped]
     for line in problems + stale:
         print(f"[long] {line}")
     failed = sum(1 for f in results.values() if f)
-    summary = (f"{len(selected)} cases, {failed} with a failure, accepted {baseline.count_kinds(old)}, "
+    summary = (f"{len(selected)} cases, {failed} with a failure, "
+               + (f"{len(skipped)} not judged (silent), " if skipped else "")
+               + f"accepted {baseline.count_kinds(old)}, "
                f"by {harness.describe(args)} in {time.time() - t0:.0f} s")
     if problems or stale:
         print(f"[long] FAILED ({len(problems)} new, {len(stale)} stale; {summary})")

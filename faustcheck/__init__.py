@@ -30,4 +30,4 @@ uses it: it must keep their verdicts (README.md, *Changing faustcheck*).
 
 from .project import configure, get  # noqa: F401
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"

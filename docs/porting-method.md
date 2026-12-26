@@ -47,7 +47,9 @@ the effect apart:
  "includes": ["dsp"],
  "faustprobe": "rust",
  "cases": [{"dsp": "dsp/voice.dsp", "name": "voice"},
-           {"dsp": "dsp/effect.dsp", "name": "effect"}],
+           {"dsp": "dsp/effect.dsp", "name": "effect",
+            "options": {"extremes": {"input": "noise", "random": 60}, "jumps": {"input": "noise"},
+                        "reinit": {"input": "noise"}, "long": {"input": "noise"}}}],
  "baselines": {"extremes": "tests/extremes-baseline.json",
                "jumps": "tests/jumps-baseline.json",
                "reinit": "tests/reinit-baseline.json",
@@ -64,14 +66,18 @@ minute (the FableSynth voice: 413 controls, faust-rs) gets
 `"options": {"jumps": {"alone": false}}`: `jumps` then renders all its
 controls jumping together, not each alone, which would take hours.
 
-Each case is rendered with its inputs at zero (`sr` and `precision` feed
-them a multisine) and every button and checkbox (a voice's `gate`) pressed
-for the first half of the render; `pitch` plays notes instead, and `clicks` feeds
-the inputs a sine and holds the buttons. Then:
+An effect gets a sound (`"input": "noise"`): `extremes`, `jumps`, `reinit` and
+`long` leave the inputs at zero by default, and a silent effect shows none of its
+defects. They say so (*not judged, silent*). `sr` and `precision` feed the inputs a
+multisine, `clicks` a sine.
+
+Each case is rendered with every button and checkbox (a voice's `gate`) pressed
+for the first half of the render; `pitch` plays notes instead, and `clicks`
+holds the buttons. Then:
 
 | Suite | What it catches | Cost (TX81Z voice + effect, C++ port) |
 |---|---|---|
-| `extremes` | a slider or entry at a bound, alone or with all the others, that makes the output non-finite or 100 times louder than the default (a division by a bound, a filter unstable at its highest frequency, a feedback reaching 1) | 220 renders, 2 s |
+| `extremes` | a slider or entry at a bound, alone or with all the others, that makes the output non-finite or 100 times louder than the default (a division by a bound, a filter unstable at its highest frequency, a feedback reaching 1); with `--random N`, the same for N settings where every control is at a bound drawn at random (two gains in a loop, each harmless alone) | 220 renders, 2 s |
 | `jumps` | the same controls jumping between their bounds at the eighths of the render, all together and one at a time: a recursive filter, an interpolated delay or a smoother that is stable at every fixed setting and thrown off by the state another setting left (a non-finite output, or 100 times the level of the default and of the held bounds) | 110 renders, 28 s with faust-rs |
 | `reinit` | a state `instanceClear()` misses, a table filled at the first rate: a host that changes rate gets another sound than a fresh instance | 6 renders, 1 s |
 | `long` | in two minutes at 192 kHz, `-single` against `-double`: a non-finite sample, a growth, subnormal outputs (a CPU cost on hosts without flush-to-zero), a drift (a float phase or counter, a sliding sum, a rotation that loses its amplitude) | 4 renders, 3 s |

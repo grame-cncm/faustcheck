@@ -125,6 +125,51 @@ class SuitesTest(unittest.TestCase):
                          ["min", "max", "min:0", "max:0", "min:1", "max:1"])
         self.assertEqual(suites.reinit_key(44100, 192000), "192000after44100")
 
+    def test_extremes_random(self):
+        few = suites.extremes_random(24, 10)
+        self.assertEqual(len(set(few)), 10)
+        self.assertTrue(all(len(s) == 24 and set(s) == {"+", "-"} for s in few))
+        # the same at every run, and at the start of a longer one
+        self.assertEqual(suites.extremes_random(24, 60)[:10], few)
+        # every combination but all at min and all at max, when there are no more
+        self.assertEqual(suites.extremes_random(2, 60), ["-+", "+-"])
+        self.assertEqual(len(suites.extremes_random(5, 30)), 30)
+        self.assertEqual(len(set(suites.extremes_random(5, 29))), 29)
+        self.assertEqual(suites.extremes_random(1, 60), [])
+        self.assertEqual(suites.extremes_random(0, 60), [])
+        self.assertEqual(suites.extremes_random(5, 0), [])
+        three = [(i, 0.0, 1.0, 0.5, name) for i, name in enumerate(("a", "b", "c"))]
+        named = dict(suites.extremes_settings(three, 60)[8:])
+        self.assertEqual(len(named), 6)
+        self.assertEqual(named["bounds:+--"], "a at max, the rest at min")
+        self.assertEqual(named["bounds:+-+"], "b at min, the rest at max")
+        ranged = [{"path": f"/p/{n}", "init": 0.5, "min": 0.0, "max": 1.0} for n in "abc"]
+        self.assertEqual([suites._setting(k, ranged) for k in ("min", "max:1", "bounds:+-+")],
+                         [[0.0, 0.0, 0.0], [0.5, 1.0, 0.5], [1.0, 0.0, 1.0]])
+
+    def test_unjudged(self):
+        res = {"test": "t", "controls": 3, "runs": {
+            "max@44100": {"peak": 0.5}, "min:0@44100": {"peak": 0.0, "skip": "silent"},
+            "bounds:++-@44100": {"peak": 0.5}}}
+        entries = {"max": "", "min:0": "", "bounds:++-": "", "bounds:+--": "", "bounds:+-": ""}
+        # bounds:+- has two controls, the program now three
+        self.assertEqual(suites.unjudged(entries, res), {"min:0", "bounds:+--"})
+
+    def test_silent(self):
+        spec = ("x.dsp", "process")
+        old = types.SimpleNamespace()  # faustlibraries' scripts: no `input`
+        self.assertEqual(suites.excitation(old), "zero")
+        self.assertIsNone(suites.silent(spec, old, 0.0))
+        noise = types.SimpleNamespace(input="noise")
+        self.assertEqual(suites.excitation(noise), "white:1")
+        self.assertEqual(suites.silent(spec, noise, 0.0, 1e-9), "silent")
+        self.assertIsNone(suites.silent(spec, noise, 0.0, 0.5))  # a gain at 0: the default sounds
+        self.assertEqual(suites.excitation(types.SimpleNamespace(input="sine:440")), "sine:440")
+        with tempfile.TemporaryDirectory() as root:
+            root = project.configure(root).root
+            for given, path in (("file:in/a.wav:0", os.path.join(root, "in/a.wav:0")), ("file:/a.wav", "/a.wav")):
+                self.assertEqual(suites.excitation(types.SimpleNamespace(input=given)), "file:" + path)
+
     def test_jumps_settings_and_schedule(self):
         one = [(0, 0.0, 1.0, 0.5, "gain")]
         self.assertEqual(suites.jumps_settings(one), [("jump", ("min", "max"), "all jumping")])
@@ -466,6 +511,57 @@ class ExampleTest(unittest.TestCase):
                 results = {res["test"]: res for res in json.load(f)["results"]}
             self.assertIn("fail", results["comb_test"]["runs"]["max@44100"])
             self.assertNotIn("fail", results["filter_test"]["runs"]["max@44100"])
+
+    def test_an_effect_needs_an_input(self):
+        # a feedback that reaches 1.02 at the top of its range: nothing shows without a sound
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "echo.dsp"), "w") as f:
+                f.write('process = _ : + ~ (@(100) : *(hslider("fb", 0.5, 0, 1.02, 0.01)));\n')
+            conf, report = os.path.join(tmp, "faustcheck.json"), os.path.join(tmp, "r.json")
+            with open(conf, "w") as f:
+                json.dump({"cases": [{"dsp": "echo.dsp"}], "baselines": {"extremes": "b.json"}}, f)
+            with open(os.path.join(tmp, "b.json"), "w") as f:
+                json.dump({"accepted": {"echo": {"max": "why"}}}, f)
+            for suite in ("extremes", "jumps", "reinit", "long"):
+                more = ["--seconds", "4", "--rate", "48000"] if suite == "long" else []
+                r = self.run_suite(suite, conf, "--faustprobe", self.probe, "--json", report, *more)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f"[{suite}] echo: not judged, silent, its inputs at zero", r.stdout)
+                self.assertNotIn("no longer needed", r.stdout)
+                with open(report) as f:
+                    self.assertIn('"skip": "silent', f.read())
+                r = self.run_suite(suite, conf, "--faustprobe", self.probe, "--input", "noise", *more)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("not judged", r.stdout)
+            r = self.run_suite("extremes", conf, "--faustprobe", self.probe, "--input", "noise",
+                               "--baseline", os.path.join(tmp, "none.json"))
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("echo (echo.dsp) all at max at 192000 Hz: peak", r.stdout)
+
+    def test_extremes_random_finds_two_controls_together(self):
+        # a feedback of a - b: within 1 with both at a bound or one alone, 1.2 at opposite bounds
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "two.dsp"), "w") as f:
+                f.write('a = hslider("a", 0.5, 0, 1.2, 0.01);\nb = hslider("b", 0.4, 0, 1.2, 0.01);\n'
+                        'process = + ~ *(a - b);\n')
+            conf, report = os.path.join(tmp, "faustcheck.json"), os.path.join(tmp, "r.json")
+            with open(conf, "w") as f:
+                json.dump({"cases": [{"dsp": "two.dsp", "options": {"extremes": {"input": "noise"}}}],
+                           "baselines": {"extremes": "b.json"}}, f)
+            r = self.run_suite("extremes", conf, "--faustprobe", self.probe)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            r = self.run_suite("extremes", conf, "--faustprobe", self.probe, "--random", "60", "--json", report)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("two (two.dsp) a at max, the rest at min at 44100 Hz: not finite", r.stdout)
+            with open(report) as f:
+                runs = json.load(f)["results"][0]["runs"]
+            self.assertEqual(runs["bounds:+-@44100"]["set"], {"/two/a": 1.2, "/two/b": 0.0})
+            r = self.run_suite("extremes", conf, "--faustprobe", self.probe, "--random", "60", "--write-baseline")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for more in (["--random", "60"], []):  # not rendered: not known to be stale
+                r = self.run_suite("extremes", conf, "--faustprobe", self.probe, *more)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertNotIn("no longer needed", r.stdout)
 
     def test_jumps_finds_what_extremes_cannot(self):
         # stable at every fixed setting (the sum of the slider's changes stays 0),

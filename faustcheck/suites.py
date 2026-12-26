@@ -10,8 +10,10 @@ faustcheck` runs them over the cases of a project (faustcheck.cases).
 - `extremes`: the sliders and number entries all at their minimum, all at
   their maximum, then each alone at each bound, the others at their default:
   a non-finite output, or a peak beyond GROWTH times the larger of 1 and the
-  default render's peak, fails. ARGS: probe, precision, rates, seconds,
-  growth, faust.
+  default render's peak, fails. RANDOM more settings, all the controls at once,
+  each at one of its bounds drawn at random: what two or three controls at
+  opposite bounds do together, which the others cannot show. ARGS: probe,
+  precision, rates, seconds, growth, faust, and random (default 0), input.
 - `jumps`: the sliders and number entries jumping between their bounds during
   the render, at its eighths (default, max, min, max, min, max, min,
   default): all together, then each alone. A non-finite output fails, or a
@@ -23,15 +25,15 @@ faustcheck` runs them over the cases of a project (faustcheck.cases).
   rates, seconds, block, growth, faust, and alone (default true; false: the
   controls jumping together only, one compilation per rate instead of one
   per control, for a program with hundreds of controls that takes minutes to
-  compile).
+  compile), input.
 - `reinit`: an instance initialized at R0, run, then initialized again at R
   must equal a fresh one at R, sample for sample (faustprobe --check
   reinit=R0), for the pairs of REINIT_PAIRS. ARGS: probe, precision,
-  seconds, block, faust.
+  seconds, block, faust, input.
 - `long`: minutes in -single and -double, analysed per second: a non-finite
   sample, a growth, subnormal outputs, or a single/double RMS gap that grows
   (drift). ARGS: probe, rate, seconds, warmup, growth, drift, early, floor,
-  timeout, faust.
+  timeout, faust, input.
 - `sr`: seconds in -double at each rate, no.noise and no.multinoise replaced
   by multisines (the same signal at every rate: noise_lib, given as the last
   -I), the inputs another multisine (noise_input) or zero; for each output,
@@ -69,16 +71,24 @@ faustcheck` runs them over the cases of a project (faustcheck.cases).
   precision, rates, seconds, input, db, controls, hold, jobs, and slots, a
   semaphore of as many renders at once over all the cases.
 
-All but `pitch` and `clicks` use the schedule of faustcheck.harness (inputs at
-zero, buttons and checkboxes pressed until half the run). A render that is not finite with the
+All but `pitch` and `clicks` use the schedule of faustcheck.harness (buttons and
+checkboxes pressed until half the run). A render that is not finite with the
 default controls is not judged by `extremes` and `reinit`: it is the business
 of a precision check.
+
+ARGS.input is what the inputs of `extremes`, `jumps`, `reinit` and `long` get
+(excitation): zero, a white noise, or what faustprobe's --in takes. An effect whose
+inputs are at zero is silent, and nothing it does wrong shows: a silent render
+is said not to be judged (silent), never counted as good. A caller whose ARGS has
+no `input` (the scripts of faustlibraries, written before it) gets inputs at zero
+and the results it always had.
 """
 
 import concurrent.futures as cf
 import csv
 import math
 import os
+import random
 import re
 import subprocess
 import tempfile
@@ -90,24 +100,94 @@ from . import harness, metrics, project
 REINIT_PAIRS = [(48000, 48000), (44100, 192000), (192000, 44100)]
 
 
+SILENT = 1e-5  # the level under which a render is silent: that of a second of `long` (--floor)
+
+
 def _result(spec):
     dsp, name = spec
     return {"test": name, "file": project.get().rel(dsp), "runs": {}}
+
+
+def excitation(args):
+    """What faustprobe's --in gets for ARGS.input: `noise` is a white noise, the same at each
+    render, another one on each input; a file is found from the root of the project (faustprobe
+    runs in a temporary directory); anything else is given as it is."""
+    given = getattr(args, "input", "zero")
+    if given.startswith("file:"):
+        return "file:" + os.path.join(project.get().root, given[len("file:"):])
+    return "white:1" if given == "noise" else given
+
+
+def silent(spec, args, *levels):
+    """Why a render of LEVELS (its peak, and that of the render it is compared with) is not
+    judged: nothing sounds in it. None when something does, or for a caller whose ARGS has
+    no `input`."""
+    if not hasattr(args, "input") or max(levels, default=0.0) >= SILENT:
+        return None
+    if args.input == "zero" and harness.inputs(spec, args):
+        return "silent, its inputs at zero (--input noise gives them a sound)"
+    return "silent"
 
 
 # ---------------------------------------------------------------------------
 # extremes
 
 
-def extremes_settings(ctrls):
+EXTREMES_NAMED = 8  # controls named in the readable name of a random setting
+
+
+def extremes_settings(ctrls, count=0):
     """The control settings to render, with a readable name for each: CTRLS are
-    (index, min, max, init, label) in the order of the user interface."""
+    (index, min, max, init, label) in the order of the user interface; COUNT settings of
+    extremes_random come last."""
     s = [("min", "all at min"), ("max", "all at max")]
     if len(ctrls) > 1:
         for i, lo, hi, _, label in ctrls:
             s.append((f"min:{i}", f"{label} = {lo:g}"))
             s.append((f"max:{i}", f"{label} = {hi:g}"))
+    for signs in extremes_random(len(ctrls), count):
+        few = "+" if signs.count("+") <= signs.count("-") else "-"
+        names = [c[4] for c, sign in zip(ctrls, signs) if sign == few]
+        s.append((f"bounds:{signs}", f"{', '.join(names[:EXTREMES_NAMED])}"
+                  + (f" and {len(names) - EXTREMES_NAMED} others" if len(names) > EXTREMES_NAMED else "")
+                  + f" at {'max' if few == '+' else 'min'}, the rest at {'min' if few == '+' else 'max'}"))
     return s
+
+
+def extremes_random(n, count):
+    """COUNT settings of N controls, each at one of its bounds: a string of N signs, `+` the
+    maximum and `-` the minimum, in the order of the user interface. Drawn at random, the
+    same at every run, the first ones the same whatever COUNT; all of them when there are no
+    more than COUNT. Never all at the same bound (`min` and `max`), never twice the same."""
+    write = lambda bits: format(bits, f"0{n}b").replace("0", "-").replace("1", "+")
+    last = 2 ** n - 1
+    if count >= last - 1:
+        return [write(bits) for bits in range(1, last)] if count > 0 else []
+    rng, found = random.Random(1), {}
+    while len(found) < count:
+        bits = rng.getrandbits(n)
+        if 0 < bits < last:
+            found[write(bits)] = None
+    return list(found)
+
+
+def unjudged(entries, res):
+    """The settings of RES (extremes, jumps, reinit) that the baseline's ENTRIES {setting:
+    reason} may still accept, for this run did not judge them: the random ones it did not
+    render (another --random), unless the number of controls has changed, and the silent ones."""
+    rendered = {key.split("@")[0] for key in res["runs"]}
+    unknown = {s for s in entries if s.startswith("bounds:") and s not in rendered
+               and len(s) == len("bounds:") + res.get("controls", 0)}
+    return unknown | {key.split("@")[0] for key, run in res["runs"].items()
+                      if run.get("skip", "").startswith("silent")}
+
+
+def _setting(key, ranged):
+    """The value of each control of RANGED at the setting KEY (`min`, `max:3`, `bounds:+-+`)."""
+    what, _, which = key.partition(":")
+    if what == "bounds":
+        return [c["max"] if sign == "+" else c["min"] for c, sign in zip(ranged, which)]
+    return [c[what] if which in ("", str(i)) else c["init"] for i, c in enumerate(ranged)]
 
 
 def _ranged(spec, args):
@@ -122,7 +202,7 @@ def _ranged(spec, args):
 
 
 def _held(spec, args, listed, ranged, keys, sr):
-    """The peaks of the renders held at the settings KEYS (`min`, `max:3`...) at rate SR,
+    """The peaks of the renders held at the settings KEYS (_setting) at rate SR,
     the default first, by one faustprobe --points run: [peak or None when not finite],
     or raises RuntimeError with the run's error."""
     frames = int(round(sr * args.seconds))
@@ -132,12 +212,9 @@ def _held(spec, args, listed, ranged, keys, sr):
             f.write(",".join(c["path"] for c in ranged) + "\n")
             f.write(",".join(repr(c["init"]) for c in ranged) + "\n")
             for key in keys:
-                bound = "max" if key.startswith("max") else "min"
-                only = int(key.split(":")[1]) if ":" in key else None
-                f.write(",".join(repr(c[bound] if only in (None, i) else c["init"])
-                                 for i, c in enumerate(ranged)) + "\n")
+                f.write(",".join(map(repr, _setting(key, ranged))) + "\n")
         doc, r = harness.run_json(args.probe, spec, [
-            "--in", "zero", "--block", "512", "-n", str(frames), "--sr", str(sr),
+            "--in", excitation(args), "--block", "512", "-n", str(frames), "--sr", str(sr),
             "--non-finite", "report", *harness.switches(listed, frames),
             "--points", points, "--reduce", "peak"], args.precision)
     if doc is None:
@@ -149,7 +226,8 @@ def _held(spec, args, listed, ranged, keys, sr):
 def extremes(spec, args):
     """The settings of SPEC: one faustprobe --points run per rate, its first row the
     default setting, then a row per setting. {"test", "file", "controls", "runs":
-    {"KEY@RATE": {"what", "peak" | "fail"}}}, or with "error"."""
+    {"KEY@RATE": {"what", "peak" | "fail" | "skip"}}}, or with "error"; a random setting has
+    its "set" too, {path: value}."""
     res = _result(spec)
     try:
         listed, ranged, ctrls = _ranged(spec, args)
@@ -159,7 +237,7 @@ def extremes(spec, args):
     res["controls"] = len(ctrls)
     if not ctrls:
         return res
-    sets = extremes_settings(ctrls)
+    sets = extremes_settings(ctrls, getattr(args, "random", 0))
     for sr in args.rates:
         try:
             default, *peaks = _held(spec, args, listed, ranged, [key for key, _ in sets], sr)
@@ -171,11 +249,16 @@ def extremes(spec, args):
         limit = args.growth * max(default, 1.0)
         for (key, what), peak in zip(sets, peaks):
             run = {"what": what}
+            if key.startswith("bounds:"):
+                run["set"] = {c["path"]: v for c, v in zip(ranged, _setting(key, ranged))}
             if peak is None:
                 run["fail"] = "not finite"
             else:
                 run["peak"] = peak
-                if peak > limit:
+                why = silent(spec, args, peak, default)
+                if why:
+                    run["skip"] = why
+                elif peak > limit:
                     run["fail"] = f"peak {peak:.3g} > {args.growth:g} x max(1, default {limit / args.growth:.3g})"
             res["runs"][f"{key}@{sr}"] = run
     return res
@@ -246,7 +329,7 @@ def jumps(spec, args):
             only = int(key.split(":")[1]) if ":" in key else None
             try:
                 doc, r = harness.run_json(args.probe, spec, [
-                    "--in", "zero", "--block", str(args.block), "-n", str(frames), "--sr", str(sr),
+                    "--in", excitation(args), "--block", str(args.block), "-n", str(frames), "--sr", str(sr),
                     "--quiet", "--non-finite", "report", *harness.switches(listed, frames),
                     *jump_schedule(ranged, frames, only)], args.precision)
             except subprocess.TimeoutExpired as e:
@@ -264,7 +347,10 @@ def jumps(spec, args):
                 top = max((c["peak"] for c in chans if c["peak"] is not None), default=0.0)
                 ref = max([1.0, default] + bounds)
                 run["peak"] = top
-                if top > args.growth * ref:
+                why = silent(spec, args, top, default)
+                if why:
+                    run["skip"] = why
+                elif top > args.growth * ref:
                     at = max((c for c in chans if c["peak"] is not None), key=lambda c: c["peak"])["peak_at"]
                     run["fail"] = (f"peak {top:.3g} (segment {at * 8 // frames}) > {args.growth:g} x "
                                    f"max(1, default {default:.3g}, held bounds "
@@ -435,7 +521,8 @@ def reinit_key(first, then):
 def reinit(spec, args):
     """The pairs of REINIT_PAIRS of SPEC, faustprobe comparing each render after a second
     init() with a fresh one. {"test", "file", "runs": {KEY: {} | {"fail"} | {"skip"} |
-    {"error"}}}, or with "error"; "skip": a render that is not finite, not compared."""
+    {"error"}}}, or with "error"; "skip": a render that is not finite, not compared, or
+    silent both times."""
     res = _result(spec)
     try:
         ctrls = harness.controls(spec, args)
@@ -447,7 +534,7 @@ def reinit(spec, args):
         frames = int(round(then * args.seconds))
         try:
             doc, r = harness.run_json(args.probe, spec, [
-                "--in", "zero", "--block", str(args.block), "-n", str(frames), "--sr", str(then),
+                "--in", excitation(args), "--block", str(args.block), "-n", str(frames), "--sr", str(then),
                 "--check", f"reinit={first}", *harness.switches(ctrls, frames)], args.precision)
         except subprocess.TimeoutExpired as e:
             res["runs"][key] = {"error": str(e)}
@@ -462,7 +549,8 @@ def reinit(spec, args):
             continue
         check = doc["runs"][0]["checks"][0]
         if check["agrees"]:
-            res["runs"][key] = {}
+            why = silent(spec, args, *(c["peak"] or 0.0 for c in doc["runs"][0]["channels"]))
+            res["runs"][key] = {"skip": why} if why else {}
             continue
         d = next(c for c in check["channels"] if c["first_beyond"])
         fb = d["first_beyond"]
@@ -489,7 +577,7 @@ def long_rows(spec, precision, args):
         ctrls = harness.controls(spec, args)
         total = args.seconds * args.rate
         doc, r = harness.run_json(args.probe, spec, [
-            "--in", "zero", "--block", "1024", "-n", str(total), "--sr", str(args.rate), "--quiet",
+            "--in", excitation(args), "--block", "1024", "-n", str(total), "--sr", str(args.rate), "--quiet",
             "--segment", "1", "--non-finite", "report", *harness.switches(ctrls, total)],
             precision, timeout=args.timeout)
     except (RuntimeError, subprocess.TimeoutExpired) as e:
@@ -548,6 +636,11 @@ def long_analyse(rows, double_rows, args):
                                   f" {args.early} s after the warm-up)")
                 break
     return found
+
+
+def long_silent(spec, rows, args):
+    """Why the long render ROWS of SPEC is not judged: silent from end to end; or None."""
+    return silent(spec, args, 0.0, *(peak for _, peak, *_ in rows))
 
 
 def long(spec, args, render=long_rows):

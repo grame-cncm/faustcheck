@@ -6,7 +6,8 @@ FRAMES/2 and released there, the sliders at their default value or a bound.
 The suites (faustcheck.suites) render it so with faustprobe, any of its three
 implementations (faustcheck.project: `faustprobe=`), written in its options:
 
-- `--in zero`, `--block N` (512; 1024 for a long render);
+- `--in zero` (or what the option --input of a suite gives), `--block N` (512; 1024
+  for a long render);
 - `--set PATH=1 --at FRAMES/2 PATH=0` for every button and checkbox. faustprobe
   cuts the block at FRAMES/2 but keeps its grid of N frames, where
   precision_arch.cpp starts a new grid there: the same samples but for a program
@@ -224,14 +225,23 @@ def controls(spec, args):
     in minutes is read once for the two renders of `long`); `--timeout 0`, which
     faust and faust-rs both take, lifts the compiler's 120 s limit, this call's
     own being 10 minutes."""
+    return [dict(c) for c in _interface(spec, args)[1]]
+
+
+def inputs(spec, args):
+    """The number of inputs of test SPEC, read with its controls."""
+    return _interface(spec, args)[0]
+
+
+def _interface(spec, args):
     dsp, name = spec
     path = os.path.abspath(dsp)
-    return [dict(c) for c in _controls(path, os.path.getmtime(path), name, args.faust,
-                                       tuple(project.get().include_options()))]
+    return _read_interface(path, os.path.getmtime(path), name, args.faust,
+                           tuple(project.get().include_options()))
 
 
 @functools.lru_cache(maxsize=None)
-def _controls(path, mtime, name, faust, includes):
+def _read_interface(path, mtime, name, faust, includes):
     with tempfile.TemporaryDirectory() as tmp:
         r = subprocess.run([faust, "--timeout", "0", "-json", "-pn", name, *includes,
                             "-O", tmp, "-o", "x.cpp", path],
@@ -240,7 +250,7 @@ def _controls(path, mtime, name, faust, includes):
         if r.returncode != 0 or not found:
             raise RuntimeError("faust -json: " + ((r.stderr.strip().splitlines() or ["?"])[-1]))
         with open(found[0]) as f:
-            ui = json.load(f)["ui"]
+            doc = json.load(f)
 
     kinds = {"button": "button", "checkbox": "checkbox", "hslider": "slider", "vslider": "slider",
              "nentry": "nentry"}
@@ -256,7 +266,7 @@ def _controls(path, mtime, name, faust, includes):
                        "init": float(item["init"]) if ranged else 0.0,
                        "min": float(item["min"]) if ranged else 0.0,
                        "max": float(item["max"]) if ranged else 1.0}
-    return tuple(walk(ui))
+    return int(doc["inputs"]), tuple(walk(doc["ui"]))
 
 
 def params(probe, spec, precision="single"):

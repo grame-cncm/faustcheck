@@ -79,6 +79,7 @@ then:
 ```bash
 python -m faustcheck list     faustcheck.json   # the cases
 python -m faustcheck extremes faustcheck.json   # controls at their bounds, all and one by one
+python -m faustcheck extremes faustcheck.json --input noise --random 60   # an effect, and 60 random settings
 python -m faustcheck jumps    faustcheck.json   # controls jumping between their bounds, all and one by one
 python -m faustcheck reinit   faustcheck.json   # a second init() equals a fresh instance
 python -m faustcheck long     faustcheck.json   # 2 minutes at 192 kHz, single against double
@@ -100,15 +101,18 @@ project, with an accepted deviation.
 
 ## What each suite judges
 
-`faustcheck/suites.py` gives the details; in short, for each case, rendered
-with the inputs at zero (sr and precision excepted), every button and
-checkbox pressed for the first half of the render (pitch plays notes instead,
-clicks holds the buttons):
+`faustcheck/suites.py` gives the details; in short, for each case, every
+button and checkbox pressed for the first half of the render (pitch plays
+notes instead, clicks holds the buttons):
 
 - **extremes**: every slider and number entry at its minimum, then at its
   maximum, then each alone at each bound, at 44.1 and 192 kHz: the output
   must stay finite, and its peak within 100 times the larger of 1 and the
-  default render's peak;
+  default render's peak. `--random N` adds N settings where every control is at
+  one of its bounds, drawn at random, the same ones at each run: what two or
+  three controls do together. The baseline names such a setting by a sign per
+  control, in the order of the user interface (`bounds:+--+`), and the `--json`
+  report gives its values;
 - **jumps**: the sliders and number entries jumping between their bounds at
   the eighths of the render (default, max, min, max, min, max, min,
   default), all together, then each alone, at 44.1 and 192 kHz: the output
@@ -166,6 +170,22 @@ clicks holds the buttons):
 - **clicks**: each slider and number entry alone, jumping between its bounds while
   the program sounds, at 48 kHz: the jump must not be heard as a click (*Controls that
   click*, below).
+
+**What the inputs get.** `sr` and `precision` feed them a multisine, `clicks` a
+sine. `extremes`, `jumps`, `reinit` and `long` leave them at zero unless
+`--input` says otherwise, and an effect is then silent, whatever it does wrong:
+an echo whose feedback exceeds 1 passes the four. A silent render is said not to
+be judged:
+
+```
+[extremes] echo: not judged, silent, its inputs at zero (--input noise gives them a sound)
+```
+
+Give an effect a sound, on the command line or in its case (`"options":
+{"extremes": {"input": "noise"}, "jumps": {"input": "noise"}, ...}`). `noise` is
+a white noise, the same at every render, another one on each input; any other
+value goes to faustprobe's `--in` as it is (`impulse`, whose decay `long` follows
+into subnormal numbers, `sine:440`, `file:PATH`, from the root of the project).
 
 A render that is not finite with the default controls is not judged by
 extremes, jumps and reinit: that is the business of precision; nor is a
@@ -282,7 +302,7 @@ drifts in its baseline with that reason.
 |---|---|
 | `project` | the project checked: root, `-I` directories, test files, sources that invalidate a build, architecture, faustprobe implementation; `configure()` once |
 | `cases`, `__main__` | the case file and `python -m faustcheck` |
-| `suites` | the generic checks: `extremes`, `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`), `sr` (`sr_describe`, `sr_compare`, the multisine `noise_lib`, `noise_input`), `precision` (`precision_measure`, `precision_verdict`, `precision_baseline`), `pitch` (`pitch_score`, `pitch_measure`, `pitch_verdict`), `clicks` (`clicks_shown`, `clicks_judge`) |
+| `suites` | the generic checks: `extremes` (`extremes_random`), `jumps`, `reinit`, `long` (`long_rows`, `long_analyse`), what their inputs get and when they are not judged (`excitation`, `silent`), `sr` (`sr_describe`, `sr_compare`, the multisine `noise_lib`, `noise_input`), `precision` (`precision_measure`, `precision_verdict`, `precision_baseline`), `pitch` (`pitch_score`, `pitch_measure`, `pitch_verdict`), `clicks` (`clicks_shown`, `clicks_judge`) |
 | `harness` | a test rendered by faustprobe with the schedule of faustlibraries' harnesses; finding and checking faustprobe; the controls in the order of the user interface (`faust -json`), their exact values (faustprobe) |
 | `baseline` | the two baseline formats, `{"comment", "accepted": {case: {key: reason}}}` and `{case: {"kinds", "reason"}}`, and their rule (precision's own format is `suites.precision_baseline`'s) |
 | `runner` | the options, thread pool, verdict loop, `--json` report and exit status of a script that checks every test |
