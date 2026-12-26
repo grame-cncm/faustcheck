@@ -93,7 +93,8 @@ Each prints what fails and what its baseline accepts, lists the baseline
 entries no longer needed, and exits with 1 on a failure. `-k REGEX` selects
 cases; `--json FILE` writes every run; `--write-baseline` records the
 current deviations, keeping the reasons already written and marking the new
-ones `TODO`: a reason is written by hand, never left as `TODO`.
+ones `TODO`: a reason is written by hand, never left as `TODO`. What the run
+did not judge (silent, not rendered, not compiled) keeps its entries.
 A case may carry its own options of a suite (`"options": {"jumps":
 {"alone": false}}`), over the file's. `examples/faustcheck.json` is a small
 project, with an accepted deviation.

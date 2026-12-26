@@ -538,6 +538,42 @@ class ExampleTest(unittest.TestCase):
             self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
             self.assertIn("echo (echo.dsp) all at max at 192000 Hz: peak", r.stdout)
 
+    def test_write_baseline_keeps_what_was_not_judged(self):
+        # an effect without a sound, then one that does not compile: neither failed nor better
+        entry = {"extremes": "max", "jumps": "jump", "reinit": suites.reinit_key(48000, 48000), "sr": "level",
+                 "pitch": "held:69", "clicks": "fb"}
+        with tempfile.TemporaryDirectory() as tmp:
+            conf, path = os.path.join(tmp, "faustcheck.json"), os.path.join(tmp, "b.json")
+            with open(conf, "w") as f:
+                json.dump({"cases": [{"dsp": "echo.dsp"}]}, f)
+            for code in ('process = _ : + ~ (@(100) : *(hslider("fb", 0.5, 0, 1.02, 0.01)));\n', "process = nothing;\n"):
+                with open(os.path.join(tmp, "echo.dsp"), "w") as f:
+                    f.write(code)
+                for suite, key in entry.items():
+                    with self.subTest(suite=suite, code=code):
+                        with open(path, "w") as f:
+                            json.dump({"accepted": {"echo": {key: "why"}}}, f)
+                        zero = [] if suite == "pitch" else ["--input", "zero"]
+                        r = self.run_suite(suite, conf, "--faustprobe", self.probe, "--baseline", path,
+                                           "--write-baseline", *zero)
+                        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                        self.assertEqual(baseline.accepted(path), {"echo": {key: "why"}}, r.stdout)
+
+    def test_write_baseline_keeps_what_was_silent_in_long(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "echo.dsp"), "w") as f:
+                f.write("process = _ : + ~ (@(100) : *(1.02));\n")
+            conf, path = os.path.join(tmp, "faustcheck.json"), os.path.join(tmp, "b.json")
+            with open(conf, "w") as f:
+                json.dump({"cases": [{"dsp": "echo.dsp"}]}, f)
+            old = {"echo": {"kinds": ["growth"], "reason": "why"}}
+            with open(path, "w") as f:
+                json.dump(old, f)
+            r = self.run_suite("long", conf, "--faustprobe", self.probe, "--baseline", path,
+                               "--write-baseline", "--seconds", "4", "--rate", "48000")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(baseline.load(path), old, r.stdout)
+
     def test_extremes_random_finds_two_controls_together(self):
         # a feedback of a - b: within 1 with both at a bound or one alone, 1.2 at opposite bounds
         with tempfile.TemporaryDirectory() as tmp:
@@ -562,6 +598,9 @@ class ExampleTest(unittest.TestCase):
                 r = self.run_suite("extremes", conf, "--faustprobe", self.probe, *more)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertNotIn("no longer needed", r.stdout)
+            r = self.run_suite("extremes", conf, "--faustprobe", self.probe, "--write-baseline")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("bounds:+-", baseline.accepted(os.path.join(tmp, "b.json"))["two"])
 
     def test_jumps_finds_what_extremes_cannot(self):
         # stable at every fixed setting (the sum of the slider's changes stays 0),

@@ -204,7 +204,7 @@ def main(argv=None):
     else:
         setting, where = (lambda k: k), (lambda k, r: k)
     results, failures, stale = runner.run(selected, named, args, entries, setting, where)
-    unknown, silences = set(), 0
+    unknown, silences = _unjudged(results, entries), 0
     for r in results:
         why = [run["skip"] for run in r["runs"].values() if run.get("skip", "").startswith("silent")]
         if why:
@@ -212,12 +212,10 @@ def main(argv=None):
             count = "" if len(why) == len(r["runs"]) else f"{len(why)} of {len(r['runs'])} runs "
             print(f"[{suite}] {r['test']}: {count}not judged, {why[0]}")
         unknown.update(f"{r['test']}: {s}" for s in suites.unjudged(entries.get(r["test"], {}), r))
-    # what this run did not judge keeps its entry: it is not known to be stale
-    stale = [line for line in stale if line not in unknown]
     runner.finish(args, results, failures, stale, entries,
                   {"suite": suite, "renderer": harness.describe(args), "input": args.input},
                   f"Accepted deviations of `python -m faustcheck {suite}`, each with its reason.",
-                  setting)
+                  setting, unknown=unknown)
     runs = sum(len(r.get("runs", {})) for r in results)
     skipped = sum(1 for r in results for run in r.get("runs", {}).values() if "skip" in run) - silences
     print(f"\n[{suite}] {len(selected)} cases, {runs} runs by {harness.describe(args)} in "
@@ -226,6 +224,13 @@ def main(argv=None):
              if skipped else "")
           + (f", {silences} not judged (silent)" if silences else ""))
     return runner.exit_status(failures, args)
+
+
+def _unjudged(results, entries, skipped=()):
+    """The entries of the cases that a run did not judge at all, those in SKIPPED and those
+    in error (not compiled...), as runner.finish takes them: `CASE: SETTING`."""
+    names = set(skipped) | {r["test"] for r in results if "error" in r}
+    return {f"{name}: {s}" for name in names for s in entries.get(name, {})}
 
 
 def _case_args(case, suite, args):
@@ -265,7 +270,8 @@ def _long(selected, args, t0):
                        for name, found in results.items()}, f, indent=1, sort_keys=True)
     old = baseline.load(args.baseline)
     if args.write_baseline:
-        new = baseline.write_kinds(args.baseline, results, old)
+        # a case not judged keeps its entry, as one not scanned
+        new = baseline.write_kinds(args.baseline, {n: f for n, f in results.items() if n not in skipped}, old)
         print(f"[long] baseline written: {len(new)} entries ({args.baseline})")
         return 0
     problems, stale = baseline.judge_kinds(results, old, args.baseline)
@@ -312,13 +318,12 @@ def _sr(selected, args, t0):
     skipped = {r["test"]: r["skip"] for r in results if "skip" in r}
     for name, why in skipped.items():
         print(f"[sr] {name}: not judged, {why}")
-    # a case not judged keeps its entries: they are not known to be stale
-    stale = [line for line in stale if line.split(": ")[0] not in skipped]
     runner.finish(args, results, failures, stale, entries,
                   {"suite": "sr", "renderer": harness.describe(args), "rates": args.rates,
                    "seconds": args.seconds, "noise": args.noise, "input": args.input},
                   "Accepted deviations of `python -m faustcheck sr`, each with its reason.",
-                  reason=lambda run, why: baseline.TODO.format(why))
+                  reason=lambda run, why: baseline.TODO.format(why),
+                  unknown=_unjudged(results, entries, skipped))
     print(f"\n[sr] {len(selected)} cases at {', '.join(map(str, args.rates))} Hz by {harness.describe(args)} "
           f"in {time.time() - t0:.0f} s: {len(set(failures))} failed"
           + (f", {len(skipped)} not judged (silent, not finite or not rendered)" if skipped else ""))
@@ -376,13 +381,12 @@ def _pitch(selected, args, t0):
             print(f"[pitch] {r['test']}: not judged, {r['skip']}")
         elif r["parts"]:
             print(f"[pitch] {r['test']}: {suites.pitch_summary(r)}")
-    # a case not judged keeps its entries: they are not known to be stale
-    stale = [line for line in stale if line.split(": ")[0] not in skipped]
     runner.finish(args, results, failures, stale, entries,
                   {"suite": "pitch", "renderer": harness.describe(args), "rates": args.rates,
                    "cents": args.cents, "start": args.start, "held": args.held, "clarity": args.clarity},
                   "Accepted deviations of `python -m faustcheck pitch`, each with its reason.",
-                  setting, reason=lambda run, why: baseline.TODO.format(why))
+                  setting, reason=lambda run, why: baseline.TODO.format(why),
+                  unknown=_unjudged(results, entries, skipped))
     print(f"\n[pitch] {len(selected)} cases at {', '.join(map(str, args.rates))} Hz by {harness.describe(args)} "
           f"in {time.time() - t0:.0f} s: {len(set(failures))} failed"
           + (f", {len(skipped)} not judged" if skipped else ""))
@@ -403,21 +407,18 @@ def _clicks(selected, args, t0):
     setting = lambda key: key.rsplit("@", 1)[0]
     results, failures, stale = runner.run(selected, named, args, entries, setting,
                                           lambda key, r: f"{r['what']} at {key.rsplit('@', 1)[1]} Hz")
-    unknown = set()
+    unknown = _unjudged(results, entries, [r["test"] for r in results if "skip" in r])
     for r in results:
         if "skip" in r:
             print(f"[clicks] {r['test']}: not judged, {r['skip']}")
-            unknown.update(f"{r['test']}: {k}" for k in entries.get(r["test"], {}))
         elif r["runs"]:
             print(f"[clicks] {r['test']}: {suites.clicks_summary(r)}")
             unknown.update(f"{r['test']}: {setting(k)}" for k, run in r["runs"].items() if "skip" in run)
-    # a control not judged keeps its entry: it is not known to be stale
-    stale = [line for line in stale if line not in unknown]
     runner.finish(args, results, failures, stale, entries,
                   {"suite": "clicks", "renderer": harness.describe(args), "rates": args.rates,
                    "seconds": args.seconds, "input": args.input, "db": args.db},
                   "Accepted deviations of `python -m faustcheck clicks`, each with its reason.",
-                  setting, reason=lambda run, why: baseline.TODO.format(why))
+                  setting, reason=lambda run, why: baseline.TODO.format(why), unknown=unknown)
     runs = [run for r in results for run in r["runs"].values()]
     skipped = sum("skip" in run for run in runs)
     print(f"\n[clicks] {len(selected)} cases, {len(runs)} controls at {', '.join(map(str, args.rates))} Hz by "

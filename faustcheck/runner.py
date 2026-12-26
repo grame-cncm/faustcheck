@@ -82,10 +82,12 @@ def run(tests, check, args, entries, setting=lambda key: key, where=lambda key, 
 
 
 def finish(args, results, failures, stale, entries, header, comment,
-           setting=lambda key: key, reason=lambda run, why: why):
+           setting=lambda key: key, reason=lambda run, why: why, unknown=()):
     """Write the --json report (HEADER, then the results) and, with --write-baseline,
     the baseline: every failed setting, with its reason in ENTRIES when it has one,
-    else REASON(run, why). List the stale entries."""
+    else REASON(run, why). List the stale entries. UNKNOWN names, as STALE does
+    (`TEST: SETTING`), what this run did not judge: its entries stay in the baseline and
+    are not stale."""
     if args.json:
         with open(args.json, "w") as f:
             json.dump({**header, "results": results}, f, indent=1)
@@ -98,8 +100,12 @@ def finish(args, results, failures, stale, entries, header, comment,
                     s = setting(key)
                     old = entries.get(res["test"], {}).get(s)
                     new.setdefault(res["test"], {})[s] = old or reason(r, why)
+        for test, settings in entries.items():
+            for s, why in settings.items():
+                if f"{test}: {s}" in unknown:
+                    new.setdefault(test, {}).setdefault(s, why)
         baseline.write(args.baseline, comment, dict(sorted(new.items())))
-    baseline.print_stale(stale, args.baseline)
+    baseline.print_stale([line for line in stale if line not in unknown], args.baseline)
 
 
 def exit_status(failures, args):
